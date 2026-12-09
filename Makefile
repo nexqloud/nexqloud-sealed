@@ -1,10 +1,11 @@
-.PHONY: all wasm wasm_exec clean prod demo image-shim image-model-attest
+.PHONY: all wasm wasm_exec clean prod demo image-shim image-model-attest image-vault
 
 GO_ROOT := $(shell go env GOROOT)
 SHIM_IMAGE ?= sealed-shim:local
 MODEL_ATTEST_IMAGE ?= sealed-model-attest:local
+VAULT_IMAGE ?= sealed-vault:local
 
-PROD_BINS := shim operator destruction-coordinator destruction-aggregator verify sealed-verify-deletion model-attest
+PROD_BINS := shim operator destruction-coordinator destruction-aggregator verify sealed-verify-deletion model-attest vault
 DEMO_BINS := registry mock-idp bootstrap
 
 all: wasm wasm_exec
@@ -50,6 +51,9 @@ clean:
 
 image-shim:
 	docker build -t "$(SHIM_IMAGE)" -f deploy/shim/Dockerfile .
+
+image-vault:
+	docker build -t "$(VAULT_IMAGE)" -f deploy/vault/Dockerfile .
 
 CONTROL_PLANE_IMAGE ?= ghcr.io/nexqloud/nexqloud-sealed/sealed-control-plane
 
