@@ -58,9 +58,11 @@ client certificate on `/v1/swap` only (`/attest` and `/v1/keys` stay public):
 | `NEXQLOUD_VAULT_TLS_KEY` | the server cert's private key (PEM) |
 | `NEXQLOUD_VAULT_CLIENT_CA` | CA (PEM) that signs das-service's client cert; setting it turns on mTLS for `/v1/swap` |
 
-Generate the PKI with `scripts/gen-vault-certs.sh` — it emits `ca.pem`,
-`vault-server.{pem,key}`, and `das-client.{pem,key}`. The vault takes the first
-three; das-service (`DAS_ENCLAVE_*`) takes `das-client.{pem,key}` + `ca.pem`.
+Generate the PKI with `scripts/gen-vault-certs.sh <out-dir> <public-hostname> [nebula-ip]` — it
+emits `ca.pem`, `vault-server.{pem,key}`, and `das-client.{pem,key}`. The hostname goes into the
+server cert's SAN and must be the name clients dial (e.g. `vault.das-dev.dcptunnel.net`) or mTLS
+hostname verification fails. The vault takes the first three; das-service (`DAS_ENCLAVE_*`) takes
+`das-client.{pem,key}` + `ca.pem`.
 
 ## Trust tiers (CI)
 
