@@ -110,8 +110,11 @@ func VerifyReceipt(wrapper ReceiptFile, challengeHex string, rootsCatalog map[st
 }
 
 func VerifyReceiptOpts(wrapper ReceiptFile, opts VerifyOpts) ReceiptResult {
-	if packageSchema(wrapper.Package) == receipt.DerivationSchema {
+	switch packageSchema(wrapper.Package) {
+	case receipt.DerivationSchema:
 		return verifyDerivationReceipt(wrapper, opts.ChallengeHex, opts.RootsCatalog)
+	case receipt.SwapSchema:
+		return verifySwapReceipt(wrapper, opts)
 	}
 	return verifyInferenceReceipt(wrapper, opts)
 }

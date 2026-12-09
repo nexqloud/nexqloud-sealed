@@ -11,6 +11,7 @@ import (
 const (
 	InferenceSchema  = "sealed-receipt/1"
 	DerivationSchema = "sealed-derivation/1"
+	SwapSchema       = "sealed-gate-swap/1"
 )
 
 type Package struct {

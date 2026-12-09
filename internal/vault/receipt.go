@@ -13,11 +13,8 @@ import (
 	"nexqloud-sealed/internal/devmode"
 	"nexqloud-sealed/internal/enclave"
 	"nexqloud-sealed/internal/receipt"
+	"nexqloud-sealed/internal/tlog"
 )
-
-// swapSchema names the gate-swap receipt so a verifier refuses a shape it does
-// not understand.
-const swapSchema = "sealed-gate-swap/1"
 
 // SwapReceipt is the signed record of one gated call: the decision's context, an
 // ed25519 signature over the JCS-canonical package, and the attestation binding
@@ -29,6 +26,7 @@ type SwapReceipt struct {
 	Attestation json.RawMessage          `json:"attestation"`
 	CertChain   receipt.CertificateChain `json:"cert_chain"`
 	Nonce       string                   `json:"nonce"`
+	LogIndex    string                   `json:"log_index,omitempty"`
 }
 
 func (v *Vault) signReceipt(box Box, method, targetHost, path string, status int) (SwapReceipt, error) {
@@ -39,7 +37,7 @@ func (v *Vault) signReceipt(box Box, method, targetHost, path string, status int
 	nonceHex := hex.EncodeToString(nonce)
 
 	pkg := map[string]any{
-		"schema":              swapSchema,
+		"schema":              receipt.SwapSchema,
 		"receipt_id":          uuid.NewString(),
 		"timestamp":           time.Now().UTC().Format(time.RFC3339),
 		"key_id":              box.KeyID,
@@ -57,6 +55,7 @@ func (v *Vault) signReceipt(box Box, method, targetHost, path string, status int
 		return SwapReceipt{}, err
 	}
 	sig := ed25519.Sign(v.signPriv, canonical)
+	sigHex := hex.EncodeToString(sig)
 
 	attJSON, certChain, err := v.requestAttestation(nonce)
 	if err != nil {
@@ -65,11 +64,12 @@ func (v *Vault) signReceipt(box Box, method, targetHost, path string, status int
 
 	return SwapReceipt{
 		Package:     pkg,
-		Signature:   hex.EncodeToString(sig),
+		Signature:   sigHex,
 		Pubkey:      hex.EncodeToString(v.signPub),
 		Attestation: attJSON,
 		CertChain:   certChain,
 		Nonce:       nonceHex,
+		LogIndex:    tlog.AppendToLog(canonical, sigHex, v.signPriv),
 	}, nil
 }
 

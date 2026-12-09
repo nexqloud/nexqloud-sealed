@@ -5,7 +5,7 @@ SHIM_IMAGE ?= sealed-shim:local
 MODEL_ATTEST_IMAGE ?= sealed-model-attest:local
 VAULT_IMAGE ?= sealed-vault:local
 
-PROD_BINS := shim operator destruction-coordinator destruction-aggregator verify sealed-verify-deletion model-attest vault
+PROD_BINS := shim operator destruction-coordinator destruction-aggregator verify sealed-verify-deletion model-attest vault sealedbox
 DEMO_BINS := registry mock-idp bootstrap
 
 all: wasm wasm_exec
