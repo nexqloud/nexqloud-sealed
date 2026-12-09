@@ -47,6 +47,21 @@ does not.)
 Set `NEXQLOUD_DEV=1` to run without SEV-SNP (deterministic dev chip/seed and no
 attestation) for local development.
 
+## TLS / mTLS
+
+Plain HTTP is the dev posture. For a real deployment, serve HTTPS and require a
+client certificate on `/v1/swap` only (`/attest` and `/v1/keys` stay public):
+
+| Env | Role |
+|-----|------|
+| `NEXQLOUD_VAULT_TLS_CERT` | the vault's HTTPS server cert (PEM) |
+| `NEXQLOUD_VAULT_TLS_KEY` | the server cert's private key (PEM) |
+| `NEXQLOUD_VAULT_CLIENT_CA` | CA (PEM) that signs das-service's client cert; setting it turns on mTLS for `/v1/swap` |
+
+Generate the PKI with `scripts/gen-vault-certs.sh` — it emits `ca.pem`,
+`vault-server.{pem,key}`, and `das-client.{pem,key}`. The vault takes the first
+three; das-service (`DAS_ENCLAVE_*`) takes `das-client.{pem,key}` + `ca.pem`.
+
 ## Trust tiers (CI)
 
 `.github/workflows/vault-image.yml` builds and pushes

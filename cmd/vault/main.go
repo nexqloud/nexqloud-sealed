@@ -1,9 +1,12 @@
 package main
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -19,6 +22,7 @@ const defaultAddr = ":8080"
 type server struct {
 	vault *vault.Vault
 	ready atomic.Bool
+	mtls  bool
 }
 
 func main() {
@@ -37,9 +41,19 @@ func main() {
 	mux.HandleFunc("/v1/keys", srv.requireReady(srv.handleKeys))
 	mux.HandleFunc("/v1/swap", srv.requireReady(srv.handleSwap))
 
+	tlsConfig, mtls, err := loadTLSConfig()
+	if err != nil {
+		log.Fatalf("tls config: %v", err)
+	}
+	srv.mtls = mtls
+
 	go func() {
-		log.Printf("sealed-vault listening on %s (health ready; vault initialising)", *addr)
-		log.Fatal(http.ListenAndServe(*addr, mux))
+		s := &http.Server{Addr: *addr, Handler: mux, TLSConfig: tlsConfig}
+		log.Printf("sealed-vault listening on %s (tls=%v mtls=%v)", *addr, tlsConfig != nil, mtls)
+		if tlsConfig != nil {
+			log.Fatal(s.ListenAndServeTLS("", ""))
+		}
+		log.Fatal(s.ListenAndServe())
 	}()
 
 	v, err := vault.New()
@@ -57,6 +71,48 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// loadTLSConfig turns on HTTPS (and, with a client CA, mTLS) for the vault. No
+// TLS env means plain HTTP, which is the dev/POC posture.
+func loadTLSConfig() (*tls.Config, bool, error) {
+	certPath := strings.TrimSpace(os.Getenv("NEXQLOUD_VAULT_TLS_CERT"))
+	keyPath := strings.TrimSpace(os.Getenv("NEXQLOUD_VAULT_TLS_KEY"))
+	caPath := strings.TrimSpace(os.Getenv("NEXQLOUD_VAULT_CLIENT_CA"))
+
+	if certPath == "" && keyPath == "" {
+		return nil, false, nil
+	}
+	if certPath == "" || keyPath == "" {
+		return nil, false, fmt.Errorf("NEXQLOUD_VAULT_TLS_CERT and NEXQLOUD_VAULT_TLS_KEY must both be set")
+	}
+	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		return nil, false, err
+	}
+	cfg := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	}
+	mtls := false
+	if caPath != "" {
+		pool := x509.NewCertPool()
+		caPEM, err := os.ReadFile(caPath)
+		if err != nil {
+			return nil, false, err
+		}
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, false, fmt.Errorf("client CA has no certificates")
+		}
+		cfg.ClientCAs = pool
+		cfg.ClientAuth = tls.VerifyClientCertIfGiven
+		mtls = true
+	}
+	return cfg, mtls, nil
+}
+
+func hasClientCert(r *http.Request) bool {
+	return r.TLS != nil && len(r.TLS.VerifiedChains) > 0
 }
 
 func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -133,6 +189,10 @@ func (s *server) handleKeys(w http.ResponseWriter, r *http.Request) {
 func (s *server) handleSwap(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.mtls && !hasClientCert(r) {
+		http.Error(w, "client certificate required", http.StatusUnauthorized)
 		return
 	}
 	var req struct {
