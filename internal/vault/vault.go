@@ -26,6 +26,7 @@ import (
 // Box is one sealed real key: the plaintext is re-sealed under the account's
 // derived key, so what sits in memory is ciphertext, never the key itself.
 type Box struct {
+	KeyID     string
 	AccountID string
 	Service   string
 	Cipher    []byte
@@ -166,19 +167,20 @@ func (v *Vault) SealKey(accountID, service string, envelope []byte) (string, err
 	}
 
 	v.mu.Lock()
-	v.boxes[keyID] = Box{AccountID: accountID, Service: service, Cipher: cipher}
+	v.boxes[boxKey(accountID, service)] = Box{KeyID: keyID, AccountID: accountID, Service: service, Cipher: cipher}
 	v.mu.Unlock()
 	return keyID, nil
 }
 
 // Swap decrypts the key for one allowed call, injects it as a bearer token,
-// forwards over TLS, and signs a receipt.
-func (v *Vault) Swap(ctx context.Context, keyID, method, targetHost, path string, headers map[string]string, body []byte) (SwapResult, error) {
+// forwards over TLS, and signs a receipt. It is addressed by account and service
+// (what the gate's door knows), not by the key id.
+func (v *Vault) Swap(ctx context.Context, accountID, service, method, targetHost, path string, headers map[string]string, body []byte) (SwapResult, error) {
 	v.mu.RLock()
-	box, ok := v.boxes[keyID]
+	box, ok := v.boxes[boxKey(accountID, service)]
 	v.mu.RUnlock()
 	if !ok {
-		return SwapResult{}, fmt.Errorf("vault: unknown key_id")
+		return SwapResult{}, fmt.Errorf("vault: no sealed key for service %q", service)
 	}
 
 	dek, err := v.dek(box.AccountID)
@@ -217,7 +219,7 @@ func (v *Vault) Swap(ctx context.Context, keyID, method, targetHost, path string
 		}
 	}
 
-	rcpt, err := v.signReceipt(box, keyID, method, targetHost, path, resp.StatusCode)
+	rcpt, err := v.signReceipt(box, method, targetHost, path, resp.StatusCode)
 	if err != nil {
 		return SwapResult{}, err
 	}
@@ -257,6 +259,10 @@ func (v *Vault) Attestation() (map[string]any, error) {
 	out["report"] = attJSON
 	out["cert_chain"] = receipt.EncodeCertificateChain(att.CertificateChain)
 	return out, nil
+}
+
+func boxKey(accountID, service string) string {
+	return accountID + "\x00" + service
 }
 
 func newID(prefix string) (string, error) {

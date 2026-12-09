@@ -17,7 +17,7 @@ the TEE, injects it, forwards over TLS, and signs a receipt.
 |-------|------|---------|
 | `GET /attest` | — | SEV-SNP report + cert chain + `seal_pubkey` + `signing_pubkey` |
 | `POST /v1/keys` | `{account_id, service, ciphertext}` | `{key_id}` — ciphertext is the base64 ECDH envelope sealed to `seal_pubkey` |
-| `POST /v1/swap` | `{key_id, method, target_host, path, headers, body}` | `{status, response_headers, response_body, receipt}` |
+| `POST /v1/swap` | `{account_id, service, method, target_host, path, headers, body}` | `{status, response_headers, response_body, receipt}` |
 
 `ciphertext` and `body` are base64. The real key never reaches the vault's HTTP
 layer as plaintext; it is opened, used, and zeroized inside the TEE.

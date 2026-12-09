@@ -136,7 +136,8 @@ func (s *server) handleSwap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		KeyID      string            `json:"key_id"`
+		AccountID  string            `json:"account_id"`
+		Service    string            `json:"service"`
 		Method     string            `json:"method"`
 		TargetHost string            `json:"target_host"`
 		Path       string            `json:"path"`
@@ -147,8 +148,8 @@ func (s *server) handleSwap(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
-	if req.KeyID == "" || req.TargetHost == "" {
-		http.Error(w, "key_id and target_host are required", http.StatusBadRequest)
+	if req.AccountID == "" || req.Service == "" || req.TargetHost == "" {
+		http.Error(w, "account_id, service and target_host are required", http.StatusBadRequest)
 		return
 	}
 	if req.Method == "" {
@@ -163,7 +164,7 @@ func (s *server) handleSwap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := s.vault.Swap(r.Context(), req.KeyID, req.Method, req.TargetHost, req.Path, req.Headers, body)
+	result, err := s.vault.Swap(r.Context(), req.AccountID, req.Service, req.Method, req.TargetHost, req.Path, req.Headers, body)
 	if err != nil {
 		log.Printf("swap: %v", err)
 		http.Error(w, "swap failed", http.StatusBadGateway)

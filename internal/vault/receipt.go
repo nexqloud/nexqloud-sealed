@@ -31,7 +31,7 @@ type SwapReceipt struct {
 	Nonce       string                   `json:"nonce"`
 }
 
-func (v *Vault) signReceipt(box Box, keyID, method, targetHost, path string, status int) (SwapReceipt, error) {
+func (v *Vault) signReceipt(box Box, method, targetHost, path string, status int) (SwapReceipt, error) {
 	nonce := make([]byte, 32)
 	if _, err := rand.Read(nonce); err != nil {
 		return SwapReceipt{}, err
@@ -42,7 +42,7 @@ func (v *Vault) signReceipt(box Box, keyID, method, targetHost, path string, sta
 		"schema":              swapSchema,
 		"receipt_id":          uuid.NewString(),
 		"timestamp":           time.Now().UTC().Format(time.RFC3339),
-		"key_id":              keyID,
+		"key_id":              box.KeyID,
 		"account_id_hash":     digest(box.AccountID),
 		"service":             box.Service,
 		"method":              method,

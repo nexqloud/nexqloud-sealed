@@ -77,7 +77,7 @@ func TestSealAndSwap(t *testing.T) {
 		t.Fatal("empty key id")
 	}
 
-	result, err := v.Swap(context.Background(), keyID, http.MethodPost, host, "/v1/refunds", map[string]string{"Content-Type": "application/json"}, []byte(`{"amount":40}`))
+	result, err := v.Swap(context.Background(), "acct1", "stripe", http.MethodPost, host, "/v1/refunds", map[string]string{"Content-Type": "application/json"}, []byte(`{"amount":40}`))
 	if err != nil {
 		t.Fatalf("swap: %v", err)
 	}
@@ -109,8 +109,8 @@ func TestSwapUnknownKeyID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := v.Swap(context.Background(), "key_nope", http.MethodGet, "example.com", "/", nil, nil); err == nil {
-		t.Fatal("expected error for unknown key id")
+	if _, err := v.Swap(context.Background(), "nope", "nope", http.MethodGet, "example.com", "/", nil, nil); err == nil {
+		t.Fatal("expected error for unknown account/service")
 	}
 }
 
