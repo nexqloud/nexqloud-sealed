@@ -74,19 +74,30 @@ func envOr(key, fallback string) string {
 }
 
 // loadTLSConfig turns on HTTPS (and, with a client CA, mTLS) for the vault. No
-// TLS env means plain HTTP, which is the dev/POC posture.
+// TLS env means plain HTTP, which is the dev/POC posture. Certs arrive either as
+// file paths (<VAR>) or base64 (<VAR>_B64) — the base64 form is what a Kata SNP
+// guest uses, since shared_fs=none cannot mount host files.
 func loadTLSConfig() (*tls.Config, bool, error) {
-	certPath := strings.TrimSpace(os.Getenv("NEXQLOUD_VAULT_TLS_CERT"))
-	keyPath := strings.TrimSpace(os.Getenv("NEXQLOUD_VAULT_TLS_KEY"))
-	caPath := strings.TrimSpace(os.Getenv("NEXQLOUD_VAULT_CLIENT_CA"))
+	certPEM, err := certMaterial("NEXQLOUD_VAULT_TLS_CERT", "NEXQLOUD_VAULT_TLS_CERT_B64")
+	if err != nil {
+		return nil, false, err
+	}
+	keyPEM, err := certMaterial("NEXQLOUD_VAULT_TLS_KEY", "NEXQLOUD_VAULT_TLS_KEY_B64")
+	if err != nil {
+		return nil, false, err
+	}
+	caPEM, err := certMaterial("NEXQLOUD_VAULT_CLIENT_CA", "NEXQLOUD_VAULT_CLIENT_CA_B64")
+	if err != nil {
+		return nil, false, err
+	}
 
-	if certPath == "" && keyPath == "" {
+	if len(certPEM) == 0 && len(keyPEM) == 0 {
 		return nil, false, nil
 	}
-	if certPath == "" || keyPath == "" {
-		return nil, false, fmt.Errorf("NEXQLOUD_VAULT_TLS_CERT and NEXQLOUD_VAULT_TLS_KEY must both be set")
+	if len(certPEM) == 0 || len(keyPEM) == 0 {
+		return nil, false, fmt.Errorf("both the vault TLS cert and key are required")
 	}
-	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		return nil, false, err
 	}
@@ -95,12 +106,8 @@ func loadTLSConfig() (*tls.Config, bool, error) {
 		MinVersion:   tls.VersionTLS12,
 	}
 	mtls := false
-	if caPath != "" {
+	if len(caPEM) > 0 {
 		pool := x509.NewCertPool()
-		caPEM, err := os.ReadFile(caPath)
-		if err != nil {
-			return nil, false, err
-		}
 		if !pool.AppendCertsFromPEM(caPEM) {
 			return nil, false, fmt.Errorf("client CA has no certificates")
 		}
@@ -109,6 +116,16 @@ func loadTLSConfig() (*tls.Config, bool, error) {
 		mtls = true
 	}
 	return cfg, mtls, nil
+}
+
+func certMaterial(pathEnv, b64Env string) ([]byte, error) {
+	if b64 := strings.TrimSpace(os.Getenv(b64Env)); b64 != "" {
+		return base64.StdEncoding.DecodeString(b64)
+	}
+	if path := strings.TrimSpace(os.Getenv(pathEnv)); path != "" {
+		return os.ReadFile(path)
+	}
+	return nil, nil
 }
 
 func hasClientCert(r *http.Request) bool {
