@@ -28,15 +28,21 @@ layer as plaintext; it is opened, used, and zeroized inside the TEE.
 - `CAP_MKNOD` — `/dev/sev-guest` node (or `--privileged`)
 
 ```bash
-make image-vault
+nerdctl pull ghcr.io/nexqloud/nexqloud-sealed/sealed-vault:stage
 
 nerdctl run -d --name sealed-vault \
   --runtime io.containerd.run.kata-qemu-snp.v2 \
+  --annotation io.kubernetes.cri.image-name=ghcr.io/nexqloud/nexqloud-sealed/sealed-vault:stage \
   --cap-add SYS_ADMIN --cap-add MKNOD \
   -p 8080:8080 \
   -e NEXQLOUD_OPERATOR_SEED=<32-byte hex> \
-  sealed-vault:local
+  ghcr.io/nexqloud/nexqloud-sealed/sealed-vault:stage
 ```
+
+The `io.kubernetes.cri.image-name` annotation is required: the SNP runtime runs
+with `shared_fs = "none"`, so Kata pulls the image inside the guest and needs that
+annotation to know which image to pull. (Kubernetes sets it automatically; nerdctl
+does not.)
 
 Set `NEXQLOUD_DEV=1` to run without SEV-SNP (deterministic dev chip/seed and no
 attestation) for local development.
