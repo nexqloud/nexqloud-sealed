@@ -7,12 +7,12 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"sync"
 	"time"
 
 	"nexqloud-sealed/internal/derive/kdf"
@@ -55,8 +55,7 @@ type Vault struct {
 
 	httpClient *http.Client
 
-	mu    sync.RWMutex
-	boxes map[string]Box
+	store Store
 }
 
 // New builds the vault, deriving its per-account seal material from the four
@@ -99,6 +98,11 @@ func New() (*Vault, error) {
 		return nil, err
 	}
 
+	store, err := openStore()
+	if err != nil {
+		return nil, err
+	}
+
 	measurementHex := "dev"
 	if len(measurement) > 0 {
 		measurementHex = hex.EncodeToString(measurement)
@@ -113,7 +117,7 @@ func New() (*Vault, error) {
 		attestBind:     attestBind,
 		measurementHex: measurementHex,
 		httpClient:     &http.Client{Timeout: 30 * time.Second},
-		boxes:          map[string]Box{},
+		store:          store,
 	}, nil
 }
 
@@ -146,7 +150,8 @@ func claimHash(accountID string) []byte {
 }
 
 // SealKey opens the customer's envelope, re-seals the real key under the
-// account's derived key, and stores the box. The plaintext key is zeroized.
+// account's derived key, and writes the box to the outside store. The plaintext
+// key is zeroized; only ciphertext (and the opaque key id) is stored.
 func (v *Vault) SealKey(accountID, service string, envelope []byte) (string, error) {
 	realKey, err := UnwrapKey(v.sealPriv, envelope)
 	if err != nil {
@@ -166,22 +171,34 @@ func (v *Vault) SealKey(accountID, service string, envelope []byte) (string, err
 		return "", err
 	}
 
-	v.mu.Lock()
-	v.boxes[boxKey(accountID, service)] = Box{KeyID: keyID, AccountID: accountID, Service: service, Cipher: cipher}
-	v.mu.Unlock()
+	rec, err := json.Marshal(boxRecord{KeyID: keyID, Ciphertext: base64.StdEncoding.EncodeToString(cipher)})
+	if err != nil {
+		return "", err
+	}
+	if err := v.store.Put(context.Background(), boxStoreKey(accountID, service), rec); err != nil {
+		return "", err
+	}
 	return keyID, nil
 }
 
 // Swap decrypts the key for one allowed call, injects it as a bearer token,
 // forwards over TLS, and signs a receipt. It is addressed by account and service
-// (what the gate's door knows), not by the key id.
-func (v *Vault) Swap(ctx context.Context, accountID, service, method, targetHost, path string, headers map[string]string, body []byte) (SwapResult, error) {
-	v.mu.RLock()
-	box, ok := v.boxes[boxKey(accountID, service)]
-	v.mu.RUnlock()
-	if !ok {
+// (what the gate's door knows), not by the key id. The box is fetched from the
+// outside store on every call, so the vault holds no key material between calls.
+func (v *Vault) Swap(ctx context.Context, accountID, service, method, targetHost, path string, headers map[string]string, body []byte, ruleSetHash string) (SwapResult, error) {
+	raw, err := v.store.Get(ctx, boxStoreKey(accountID, service))
+	if err != nil {
 		return SwapResult{}, fmt.Errorf("vault: no sealed key for service %q", service)
 	}
+	var rec boxRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return SwapResult{}, fmt.Errorf("vault: corrupt key box: %w", err)
+	}
+	cipher, err := base64.StdEncoding.DecodeString(rec.Ciphertext)
+	if err != nil {
+		return SwapResult{}, fmt.Errorf("vault: corrupt key box: %w", err)
+	}
+	box := Box{KeyID: rec.KeyID, AccountID: accountID, Service: service, Cipher: cipher}
 
 	dek, err := v.dek(box.AccountID)
 	if err != nil {
@@ -219,7 +236,7 @@ func (v *Vault) Swap(ctx context.Context, accountID, service, method, targetHost
 		}
 	}
 
-	rcpt, err := v.signReceipt(box, method, targetHost, path, resp.StatusCode)
+	rcpt, err := v.signReceipt(box, method, targetHost, path, resp.StatusCode, ruleSetHash)
 	if err != nil {
 		return SwapResult{}, err
 	}
@@ -261,8 +278,69 @@ func (v *Vault) Attestation() (map[string]any, error) {
 	return out, nil
 }
 
-func boxKey(accountID, service string) string {
-	return accountID + "\x00" + service
+// boxRecord is what lives in the store for one sealed key: the opaque key id
+// (receipt metadata) and the ciphertext. The ciphertext is the account-keyed
+// sealed blob, never the plaintext key.
+type boxRecord struct {
+	KeyID      string `json:"key_id"`
+	Ciphertext string `json:"ciphertext"`
+}
+
+func boxStoreKey(accountID, service string) string {
+	return "box:" + accountID + "\x00" + service
+}
+
+func rulesStoreKey(accountID string) string {
+	return "rules:" + accountID
+}
+
+func standinStoreKey(fingerprint string) string {
+	return "standin:" + fingerprint
+}
+
+func standinFingerprint(standin string) string {
+	sum := sha256.Sum256([]byte(standin))
+	return hex.EncodeToString(sum[:])
+}
+
+// SetRule seals the account's active rule set (YAML) under the account's
+// derived key and writes it to the outside store — one more sealed blob per
+// customer, no new key derivation.
+func (v *Vault) SetRule(ctx context.Context, accountID string, ruleYAML []byte) error {
+	dek, err := v.dek(accountID)
+	if err != nil {
+		return err
+	}
+	return v.store.Put(ctx, rulesStoreKey(accountID), state.Seal(dek, ruleYAML))
+}
+
+// GetRule loads and decrypts the account's active rule set.
+func (v *Vault) GetRule(ctx context.Context, accountID string) ([]byte, error) {
+	blob, err := v.store.Get(ctx, rulesStoreKey(accountID))
+	if err != nil {
+		return nil, err
+	}
+	dek, err := v.dek(accountID)
+	if err != nil {
+		return nil, err
+	}
+	return state.Open(dek, blob)
+}
+
+// LookupStandin resolves a stand-in (gate) key to its account inside the gate.
+// Only the fingerprint of the key is stored, so the store never holds the key
+// itself.
+func (v *Vault) LookupStandin(ctx context.Context, standin string) (string, error) {
+	account, err := v.store.Get(ctx, standinStoreKey(standinFingerprint(standin)))
+	if err != nil {
+		return "", err
+	}
+	return string(account), nil
+}
+
+// RegisterStandin records a stand-in key's fingerprint -> account mapping.
+func (v *Vault) RegisterStandin(ctx context.Context, standin, accountID string) error {
+	return v.store.Put(ctx, standinStoreKey(standinFingerprint(standin)), []byte(accountID))
 }
 
 func newID(prefix string) (string, error) {

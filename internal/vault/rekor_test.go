@@ -56,7 +56,7 @@ func TestSwapReceiptPublishedToRekor(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	result, err := v.Swap(context.Background(), "acct1", "stripe", http.MethodPost, host, "/v1/refunds", nil, []byte(`{"amount":40}`))
+	result, err := v.Swap(context.Background(), "acct1", "stripe", http.MethodPost, host, "/v1/refunds", nil, []byte(`{"amount":40}`), "")
 	if err != nil {
 		t.Fatalf("swap: %v", err)
 	}

@@ -1,0 +1,161 @@
+package vault
+
+import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+)
+
+// Door is the gate's entry point: it resolves the stand-in key to an account,
+// loads and decrypts the account's rule set, evaluates the call, and on allow
+// swaps in-process and forwards. It runs entirely inside the TEE.
+type Door struct {
+	vault *Vault
+}
+
+func NewDoor(v *Vault) *Door {
+	return &Door{vault: v}
+}
+
+// ServeHTTP handles one gated call. Every HTTP method is forwarded verbatim;
+// the stand-in key travels in X-API-Key, the target host/path in X-Gate-Host
+// and X-Gate-Path.
+func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	accountID, ok := d.resolveAccount(w, r)
+	if !ok {
+		return
+	}
+
+	service := r.Header.Get("X-Gate-Host")
+	if service == "" {
+		http.Error(w, `{"error":"X-Gate-Host header required"}`, http.StatusBadRequest)
+		return
+	}
+	path := r.Header.Get("X-Gate-Path")
+	if path == "" {
+		path = "/"
+	}
+
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, `{"error":"bad request"}`, http.StatusBadRequest)
+		return
+	}
+
+	ruleYAML, err := d.vault.GetRule(r.Context(), accountID)
+	if err != nil {
+		// No (or unopenable) rule set: fail closed.
+		writeDecision(w, http.StatusForbidden, DecisionDeny)
+		return
+	}
+	ruleSet, err := ParseRules(ruleYAML)
+	if err != nil {
+		slog.Error("gate rule parse error", "error", err)
+		writeDecision(w, http.StatusForbidden, DecisionDeny)
+		return
+	}
+	ruleSetHash := hashBytes(ruleYAML)
+
+	call := Call{
+		AccountID: accountID,
+		Service:   service,
+		Method:    r.Method,
+		Path:      path,
+		Headers:   forwardHeaders(r.Header),
+		Body:      body,
+	}
+
+	switch ruleSet.Evaluate(call) {
+	case DecisionAllow:
+		result, err := d.vault.Swap(r.Context(), accountID, service, call.Method, service, path, firstHeaders(call.Headers), body, ruleSetHash)
+		if err != nil {
+			slog.Error("gate swap failed", "error", err)
+			http.Error(w, `{"error":"gate upstream failed"}`, http.StatusBadGateway)
+			return
+		}
+		writeSwapResult(w, result)
+	case DecisionHold:
+		writeDecision(w, http.StatusPreconditionRequired, DecisionHold)
+	case DecisionLimit:
+		writeDecision(w, http.StatusTooManyRequests, DecisionLimit)
+	case DecisionStopped:
+		writeDecision(w, http.StatusLocked, DecisionStopped)
+	default:
+		writeDecision(w, http.StatusForbidden, DecisionDeny)
+	}
+}
+
+func (d *Door) resolveAccount(w http.ResponseWriter, r *http.Request) (string, bool) {
+	key := r.Header.Get("X-API-Key")
+	if key == "" {
+		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		return "", false
+	}
+	accountID, err := d.vault.LookupStandin(r.Context(), key)
+	if err != nil {
+		slog.Warn("gate unknown stand-in key")
+		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		return "", false
+	}
+	return accountID, true
+}
+
+func firstHeaders(h http.Header) map[string]string {
+	out := make(map[string]string, len(h))
+	for k, vv := range h {
+		if len(vv) > 0 {
+			out[k] = vv[0]
+		}
+	}
+	return out
+}
+
+func hashBytes(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func writeDecision(w http.ResponseWriter, code int, d Decision) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(map[string]string{"decision": string(d)})
+}
+
+func writeSwapResult(w http.ResponseWriter, result SwapResult) {
+	for k, v := range result.Headers {
+		w.Header().Set(k, v)
+	}
+	if receiptJSON, err := json.Marshal(result.Receipt); err == nil {
+		w.Header().Set("X-Gate-Receipt", base64.StdEncoding.EncodeToString(receiptJSON))
+	}
+	w.WriteHeader(result.Status)
+	_, _ = w.Write(result.Body)
+}
+
+func forwardHeaders(src http.Header) http.Header {
+	dst := make(http.Header, len(src))
+	for k, vv := range src {
+		if isSkippedForwardHeader(k) {
+			continue
+		}
+		for _, v := range vv {
+			dst.Add(k, v)
+		}
+	}
+	return dst
+}
+
+func isSkippedForwardHeader(k string) bool {
+	switch k {
+	case "Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization",
+		"Te", "Trailer", "Transfer-Encoding", "Upgrade",
+		"Host", "Content-Length", "Authorization",
+		"X-Api-Key", "X-Gate-Host", "X-Gate-Path":
+		return true
+	}
+	return false
+}

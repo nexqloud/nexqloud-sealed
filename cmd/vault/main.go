@@ -21,8 +21,8 @@ const defaultAddr = ":8080"
 
 type server struct {
 	vault *vault.Vault
+	door  *vault.Door
 	ready atomic.Bool
-	mtls  bool
 }
 
 func main() {
@@ -39,17 +39,18 @@ func main() {
 	mux.HandleFunc("/health", srv.handleHealth)
 	mux.HandleFunc("/attest", srv.handleAttest)
 	mux.HandleFunc("/v1/keys", srv.requireReady(srv.handleKeys))
-	mux.HandleFunc("/v1/swap", srv.requireReady(srv.handleSwap))
+	mux.HandleFunc("/v1/rules", srv.requireReady(srv.handleRules))
+	mux.HandleFunc("/v1/standins", srv.requireReady(srv.handleStandins))
+	mux.Handle("/gate", srv.requireReady(srv.handleGate))
 
-	tlsConfig, mtls, err := loadTLSConfig()
+	tlsConfig, _, err := loadTLSConfig()
 	if err != nil {
 		log.Fatalf("tls config: %v", err)
 	}
-	srv.mtls = mtls
 
 	go func() {
 		s := &http.Server{Addr: *addr, Handler: mux, TLSConfig: tlsConfig}
-		log.Printf("sealed-vault listening on %s (tls=%v mtls=%v)", *addr, tlsConfig != nil, mtls)
+		log.Printf("sealed-vault listening on %s (tls=%v)", *addr, tlsConfig != nil)
 		if tlsConfig != nil {
 			log.Fatal(s.ListenAndServeTLS("", ""))
 		}
@@ -61,6 +62,7 @@ func main() {
 		log.Fatalf("init vault: %v", err)
 	}
 	srv.vault = v
+	srv.door = vault.NewDoor(v)
 	srv.ready.Store(true)
 	log.Printf("sealed-vault ready (dev=%v, measurement=%s)", devmode.Enabled(), v.Measurement())
 	select {}
@@ -126,10 +128,6 @@ func certMaterial(pathEnv, b64Env string) ([]byte, error) {
 		return os.ReadFile(path)
 	}
 	return nil, nil
-}
-
-func hasClientCert(r *http.Request) bool {
-	return r.TLS != nil && len(r.TLS.VerifiedChains) > 0
 }
 
 func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -203,58 +201,67 @@ func (s *server) handleKeys(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"key_id": keyID})
 }
 
-func (s *server) handleSwap(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
+// handleGate is the door: the agent's entry point. The stand-in key and target
+// travel in headers; the door resolves, enforces and swaps all inside the TEE.
+func (s *server) handleGate(w http.ResponseWriter, r *http.Request) {
+	s.door.ServeHTTP(w, r)
+}
+
+// handleRules seals an account's active rule set (YAML) and writes it to the
+// store. POC-only ingestion: in the target the control plane writes the shared
+// store directly.
+func (s *server) handleRules(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPut && r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if s.mtls && !hasClientCert(r) {
-		http.Error(w, "client certificate required", http.StatusUnauthorized)
-		return
-	}
 	var req struct {
-		AccountID  string            `json:"account_id"`
-		Service    string            `json:"service"`
-		Method     string            `json:"method"`
-		TargetHost string            `json:"target_host"`
-		Path       string            `json:"path"`
-		Headers    map[string]string `json:"headers"`
-		Body       string            `json:"body"`
+		AccountID string `json:"account_id"`
+		Rule      string `json:"rule"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
-	if req.AccountID == "" || req.Service == "" || req.TargetHost == "" {
-		http.Error(w, "account_id, service and target_host are required", http.StatusBadRequest)
+	if req.AccountID == "" || req.Rule == "" {
+		http.Error(w, "account_id and rule are required", http.StatusBadRequest)
 		return
 	}
-	if req.Method == "" {
-		req.Method = http.MethodGet
-	}
-	if req.Path == "" {
-		req.Path = "/"
-	}
-	body, err := base64.StdEncoding.DecodeString(req.Body)
-	if err != nil {
-		http.Error(w, "body must be base64", http.StatusBadRequest)
+	if _, err := vault.ParseRules([]byte(req.Rule)); err != nil {
+		http.Error(w, "invalid rule: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	if err := s.vault.SetRule(r.Context(), req.AccountID, []byte(req.Rule)); err != nil {
+		log.Printf("set rule: %v", err)
+		http.Error(w, "could not set rule", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
 
-	result, err := s.vault.Swap(r.Context(), req.AccountID, req.Service, req.Method, req.TargetHost, req.Path, req.Headers, body)
-	if err != nil {
-		log.Printf("swap: %v", err)
-		http.Error(w, "swap failed", http.StatusBadGateway)
+// handleStandins records a stand-in (gate) key's fingerprint -> account mapping.
+// POC-only ingestion, as with handleRules.
+func (s *server) handleStandins(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-
-	w.Header().Set("Content-Type", "application/json")
-	enc := json.NewEncoder(w)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(map[string]any{
-		"status":           result.Status,
-		"response_headers": result.Headers,
-		"response_body":    base64.StdEncoding.EncodeToString(result.Body),
-		"receipt":          result.Receipt,
-	})
+	var req struct {
+		AccountID  string `json:"account_id"`
+		StandinKey string `json:"standin_key"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if req.AccountID == "" || req.StandinKey == "" {
+		http.Error(w, "account_id and standin_key are required", http.StatusBadRequest)
+		return
+	}
+	if err := s.vault.RegisterStandin(r.Context(), req.StandinKey, req.AccountID); err != nil {
+		log.Printf("register standin: %v", err)
+		http.Error(w, "could not register stand-in", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
