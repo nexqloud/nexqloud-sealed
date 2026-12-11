@@ -23,13 +23,11 @@ import (
 	"nexqloud-sealed/internal/receipt"
 )
 
-// Box is one sealed real key: the plaintext is re-sealed under the account's
-// derived key, so what sits in memory is ciphertext, never the key itself.
+// Box identifies one sealed key: its id and the account/service it unlocks.
 type Box struct {
 	KeyID     string
 	AccountID string
 	Service   string
-	Cipher    []byte
 }
 
 // SwapResult is the forwarded response plus the signed receipt for the swap.
@@ -136,9 +134,10 @@ func (v *Vault) Measurement() string {
 	return v.measurementHex
 }
 
-// dek derives the per-account seal key. The customer-held piece of the four-part
-// key is folded into the claim hash for the POC: a single enclave serves every
-// account, so that piece is not multi-party yet.
+// dek derives the per-account seal key (the four-part key). Deferred in the POC:
+// the gate stores the browser's envelope as-is and unwraps it directly. The
+// four-part key returns for the multi-tenant re-seal, where a single enclave
+// serves every account and must not open another account's box.
 func (v *Vault) dek(accountID string) ([]byte, error) {
 	claim := claimHash(accountID)
 	return kdf.DeriveDEK(v.seed, v.chip, claim, v.attestBind, accountID, material.KeyVersion)
@@ -149,29 +148,15 @@ func claimHash(accountID string) []byte {
 	return sum[:]
 }
 
-// SealKey opens the customer's envelope, re-seals the real key under the
-// account's derived key, and writes the box to the outside store. The plaintext
-// key is zeroized; only ciphertext (and the opaque key id) is stored.
+// SealKey stores the customer's envelope as-is, keyed by account and service.
+// The envelope is already ciphertext sealed to this vault's public key; only the
+// vault's private half opens it, and the vault decrypts it only on a swap.
 func (v *Vault) SealKey(accountID, service string, envelope []byte) (string, error) {
-	realKey, err := UnwrapKey(v.sealPriv, envelope)
-	if err != nil {
-		return "", fmt.Errorf("open customer envelope: %w", err)
-	}
-
-	dek, err := v.dek(accountID)
-	if err != nil {
-		state.Zeroize(realKey)
-		return "", err
-	}
-	cipher := state.Seal(dek, realKey)
-	state.Zeroize(realKey)
-
 	keyID, err := newID("key_")
 	if err != nil {
 		return "", err
 	}
-
-	rec, err := json.Marshal(boxRecord{KeyID: keyID, Ciphertext: base64.StdEncoding.EncodeToString(cipher)})
+	rec, err := json.Marshal(boxRecord{KeyID: keyID, Ciphertext: base64.StdEncoding.EncodeToString(envelope)})
 	if err != nil {
 		return "", err
 	}
@@ -194,19 +179,15 @@ func (v *Vault) Swap(ctx context.Context, accountID, service, method, targetHost
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		return SwapResult{}, fmt.Errorf("vault: corrupt key box: %w", err)
 	}
-	cipher, err := base64.StdEncoding.DecodeString(rec.Ciphertext)
+	envelope, err := base64.StdEncoding.DecodeString(rec.Ciphertext)
 	if err != nil {
 		return SwapResult{}, fmt.Errorf("vault: corrupt key box: %w", err)
 	}
-	box := Box{KeyID: rec.KeyID, AccountID: accountID, Service: service, Cipher: cipher}
+	box := Box{KeyID: rec.KeyID, AccountID: accountID, Service: service}
 
-	dek, err := v.dek(box.AccountID)
+	realKey, err := UnwrapKey(v.sealPriv, envelope)
 	if err != nil {
-		return SwapResult{}, err
-	}
-	realKey, err := state.Open(dek, box.Cipher)
-	if err != nil {
-		return SwapResult{}, fmt.Errorf("open key box: %w", err)
+		return SwapResult{}, fmt.Errorf("open customer envelope: %w", err)
 	}
 	defer state.Zeroize(realKey)
 
@@ -303,28 +284,15 @@ func standinFingerprint(standin string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// SetRule seals the account's active rule set (YAML) under the account's
-// derived key and writes it to the outside store — one more sealed blob per
-// customer, no new key derivation.
+// SetRule stores the account's active rule set (YAML). Rule text is not a
+// secret, so it is stored as-is; only the key is sealed.
 func (v *Vault) SetRule(ctx context.Context, accountID string, ruleYAML []byte) error {
-	dek, err := v.dek(accountID)
-	if err != nil {
-		return err
-	}
-	return v.store.Put(ctx, rulesStoreKey(accountID), state.Seal(dek, ruleYAML))
+	return v.store.Put(ctx, rulesStoreKey(accountID), ruleYAML)
 }
 
-// GetRule loads and decrypts the account's active rule set.
+// GetRule loads the account's active rule set.
 func (v *Vault) GetRule(ctx context.Context, accountID string) ([]byte, error) {
-	blob, err := v.store.Get(ctx, rulesStoreKey(accountID))
-	if err != nil {
-		return nil, err
-	}
-	dek, err := v.dek(accountID)
-	if err != nil {
-		return nil, err
-	}
-	return state.Open(dek, blob)
+	return v.store.Get(ctx, rulesStoreKey(accountID))
 }
 
 // LookupStandin resolves a stand-in (gate) key to its account inside the gate.
