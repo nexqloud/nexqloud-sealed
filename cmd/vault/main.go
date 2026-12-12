@@ -164,6 +164,8 @@ func (s *server) handleAttest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "attestation failed", http.StatusInternalServerError)
 		return
 	}
+	// Public, read by the customer's browser directly (cross-origin) before sealing.
+	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(att)
 }
