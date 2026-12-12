@@ -15,12 +15,15 @@ the TEE, injects it, forwards over TLS, and signs a receipt.
 
 | Route | Body | Returns |
 |-------|------|---------|
-| `GET /attest` | — | SEV-SNP report + cert chain + `seal_pubkey` + `signing_pubkey` |
-| `POST /v1/keys` | `{account_id, service, ciphertext}` | `{key_id}` — ciphertext is the base64 ECDH envelope sealed to `seal_pubkey` |
-| `POST /v1/swap` | `{account_id, service, method, target_host, path, headers, body}` | `{status, response_headers, response_body, receipt}` |
+| `GET /health` | — | `{status}` |
+| `GET /attest` | — | SEV-SNP report + cert chain + `seal_pubkey` + `signing_pubkey` + `measurement` (CORS `*`) |
+| `POST /v1/keys` | `{account_id, service, ciphertext}` | `{key_id}` — `ciphertext` is the base64 ECDH envelope sealed to `seal_pubkey`, stored as-is and unwrapped on swap |
+| `POST /v1/rules` | `{account_id, rule}` | 204 — the account's active rule set (YAML), stored plaintext |
+| `POST /v1/standins` | `{account_id, standin_key}` | 204 — registers a stand-in key → account |
+| `ANY /gate` | headers `X-API-Key` (stand-in), `X-Gate-Host`, `X-Gate-Path` + body | the upstream response + `X-Gate-Receipt` (the signed receipt) |
 
-`ciphertext` and `body` are base64. The real key never reaches the vault's HTTP
-layer as plaintext; it is opened, used, and zeroized inside the TEE.
+`ciphertext` is base64. The real key never reaches the vault's HTTP layer as
+plaintext; it is opened, used, and zeroized inside the TEE.
 
 ## Runtime requirements
 
@@ -47,22 +50,23 @@ does not.)
 Set `NEXQLOUD_DEV=1` to run without SEV-SNP (deterministic dev chip/seed and no
 attestation) for local development.
 
-## TLS / mTLS
+## TLS
 
-Plain HTTP is the dev posture. For a real deployment, serve HTTPS and require a
-client certificate on `/v1/swap` only (`/attest` and `/v1/keys` stay public):
+Plain HTTP is the dev posture. For a real deployment, serve HTTPS with the vault's
+own server cert (the edge L4-passthroughs it). There is no client-certificate
+requirement: the old `/v1/swap` mTLS hop went away when the door moved into the
+gate; the door authenticates by the stand-in key (`X-API-Key`), not mTLS.
 
 | Env | Role |
 |-----|------|
 | `NEXQLOUD_VAULT_TLS_CERT` | the vault's HTTPS server cert (PEM) |
 | `NEXQLOUD_VAULT_TLS_KEY` | the server cert's private key (PEM) |
-| `NEXQLOUD_VAULT_CLIENT_CA` | CA (PEM) that signs das-service's client cert; setting it turns on mTLS for `/v1/swap` |
+| `NEXQLOUD_VAULT_CLIENT_CA` | unused for mTLS now; kept only if a future client-cert path is added |
 
 Generate the PKI with `scripts/gen-vault-certs.sh <out-dir> <public-hostname> [nebula-ip]` — it
 emits `ca.pem`, `vault-server.{pem,key}`, and `das-client.{pem,key}`. The hostname goes into the
-server cert's SAN and must be the name clients dial (e.g. `vault.das-dev.dcptunnel.net`) or mTLS
-hostname verification fails. The vault takes the first three; das-service (`DAS_ENCLAVE_*`) takes
-`das-client.{pem,key}` + `ca.pem`.
+server cert's SAN and must be the name clients dial (e.g. `vault.das-dev.dcptunnel.net`) or TLS
+hostname verification fails.
 
 ## Trust tiers (CI)
 
