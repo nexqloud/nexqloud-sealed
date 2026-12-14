@@ -61,6 +61,8 @@ type Vault struct {
 	ingestClient *http.Client
 
 	store Store
+
+	approvalMu sync.Mutex
 }
 
 // New builds the vault, deriving its per-account seal material from the four

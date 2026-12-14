@@ -71,6 +71,23 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	decision := ruleSet.Evaluate(call)
+	var approvalID string
+	if decision == DecisionHold {
+		outcome, ap, err := d.vault.ResolveHold(r.Context(), accountID, rec.RuleID, service, call.Method, path, body)
+		if err != nil {
+			slog.Error("gate approval hold failed", "error", err)
+			http.Error(w, `{"error":"gate approval failed"}`, http.StatusBadGateway)
+			return
+		}
+		approvalID = ap.ID
+		switch outcome {
+		case ApprovalApproved:
+			// A person approved this exact request: it proceeds as allow, once.
+			decision = DecisionAllow
+		case "denied":
+			decision = DecisionDeny
+		}
+	}
 	receiptID := ""
 	status := 0
 	var rawReceipt json.RawMessage
@@ -92,7 +109,7 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeSwapResult(w, result)
 	case DecisionHold:
 		status = http.StatusPreconditionRequired
-		writeDecision(w, status, DecisionHold)
+		writeDecisionApproval(w, status, DecisionHold, approvalID)
 	case DecisionLimit:
 		status = http.StatusTooManyRequests
 		writeDecision(w, status, DecisionLimit)
@@ -101,7 +118,7 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeDecision(w, status, DecisionStopped)
 	default:
 		status = http.StatusForbidden
-		writeDecision(w, status, DecisionDeny)
+		writeDecisionApproval(w, status, DecisionDeny, approvalID)
 	}
 	d.vault.PushReceipt(r.Context(), ReceiptPing{
 		AccountID:   accountID,
@@ -147,9 +164,17 @@ func hashBytes(b []byte) string {
 }
 
 func writeDecision(w http.ResponseWriter, code int, d Decision) {
+	writeDecisionApproval(w, code, d, "")
+}
+
+func writeDecisionApproval(w http.ResponseWriter, code int, d Decision, approvalID string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(map[string]string{"decision": string(d)})
+	out := map[string]string{"decision": string(d)}
+	if approvalID != "" {
+		out["approval_id"] = approvalID
+	}
+	_ = json.NewEncoder(w).Encode(out)
 }
 
 func writeSwapResult(w http.ResponseWriter, result SwapResult) {

@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -42,6 +43,8 @@ func main() {
 	mux.HandleFunc("/v1/keys", srv.requireReady(srv.handleKeys))
 	mux.HandleFunc("/v1/rules", srv.requireReady(srv.handleRules))
 	mux.HandleFunc("/v1/standins", srv.requireReady(srv.handleStandins))
+	mux.HandleFunc("/v1/approvals", srv.requireReady(srv.handleApprovals))
+	mux.HandleFunc("/v1/approvals/decide", srv.requireReady(srv.handleApprovalDecide))
 	mux.Handle("/gate", srv.requireReady(srv.handleGate))
 
 	tlsConfig, _, err := loadTLSConfig()
@@ -315,4 +318,67 @@ func (s *server) handleStandins(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleApprovals lists an account's gate approvals (waiting and decided).
+// GET /v1/approvals?account_id=...
+func (s *server) handleApprovals(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	account := strings.TrimSpace(r.URL.Query().Get("account_id"))
+	if account == "" {
+		http.Error(w, "account_id is required", http.StatusBadRequest)
+		return
+	}
+	list, err := s.vault.ListApprovals(r.Context(), account)
+	if err != nil {
+		log.Printf("list approvals: %v", err)
+		http.Error(w, "could not list approvals", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"approvals": list})
+}
+
+// handleApprovalDecide records a person's approve/refuse for a waiting approval.
+// POST /v1/approvals/decide {account_id, approval_id, decision, decided_by}
+func (s *server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		AccountID  string `json:"account_id"`
+		ApprovalID string `json:"approval_id"`
+		Decision   string `json:"decision"`
+		DecidedBy  string `json:"decided_by"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if req.AccountID == "" || req.ApprovalID == "" {
+		http.Error(w, "account_id and approval_id are required", http.StatusBadRequest)
+		return
+	}
+	ap, err := s.vault.DecideApproval(r.Context(), req.AccountID, req.ApprovalID, req.Decision, req.DecidedBy)
+	if err != nil {
+		status := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, vault.ErrApprovalNotFound):
+			status = http.StatusNotFound
+		case errors.Is(err, vault.ErrApprovalDecided), errors.Is(err, vault.ErrApprovalExpired):
+			status = http.StatusConflict
+		default:
+			if strings.Contains(err.Error(), "decision must be") {
+				status = http.StatusBadRequest
+			}
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(ap)
 }
