@@ -351,7 +351,7 @@ const RECEIPT_TYPE_INFO = {
   'sealed-gate-swap/1': {
     kind: 'Gate swap',
     accent: 'derivation',
-    title: 'Sealed Gate Swap Receipt',
+    title: 'SealedBox Swap Receipt',
     subtitle:
       'Issued per gated call. Attests the rule decision and rule-set hash, the sealed key swap inside AMD SEV-SNP, and the upstream response.',
   },
