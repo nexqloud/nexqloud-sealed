@@ -211,3 +211,63 @@ func TestSOCKSGateEndToEnd(t *testing.T) {
 		t.Fatalf("no-standin status = %d", resp2.StatusCode)
 	}
 }
+
+func TestSOCKSPassThroughUngatedHost(t *testing.T) {
+	t.Setenv("NEXQLOUD_DEV", "1")
+
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("pong"))
+	}))
+	defer upstream.Close()
+	u, _ := url.Parse(upstream.URL)
+	_, portStr, _ := net.SplitHostPort(u.Host)
+	var port int
+	for _, c := range portStr {
+		port = port*10 + int(c-'0')
+	}
+
+	v, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, keyPEM, _ := testGateCA(t)
+	ca, err := NewGateCA(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	socks := NewSOCKS(ca, NewDoor(v), "user", "pass")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = socks.Serve(ln) }()
+	defer ln.Close()
+
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := socksAuth(c, "user", "pass"); err != nil {
+		t.Fatal(err)
+	}
+	if err := socksConnect(c, "127.0.0.1", port); err != nil {
+		t.Fatal(err)
+	}
+	tc := tls.Client(c, &tls.Config{InsecureSkipVerify: true}) //nolint:gosec // test upstream
+	if err := tc.Handshake(); err != nil {
+		t.Fatalf("tls handshake: %v", err)
+	}
+	req := fmt.Sprintf("GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", u.Host)
+	if _, err := tc.Write([]byte(req)); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(tc), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 || string(body) != "pong" {
+		t.Fatalf("pass-through got %d %q", resp.StatusCode, body)
+	}
+}

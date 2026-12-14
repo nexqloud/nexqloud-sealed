@@ -2,6 +2,7 @@ package vault
 
 import (
 	"bufio"
+	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -9,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -50,14 +53,9 @@ func NewGateCA(certPEM, keyPEM []byte) (*GateCA, error) {
 	if kb == nil {
 		return nil, errors.New("gate CA key is not PEM")
 	}
-	var key crypto.Signer
-	switch k := mustParseKey(kb.Bytes); v := k.(type) {
-	case crypto.Signer:
-		key = v
-	case nil:
-		return nil, errors.New("unsupported gate CA key")
-	default:
-		return nil, errors.New("gate CA key is not a signer")
+	key, ok := mustParseKey(kb.Bytes).(crypto.Signer)
+	if !ok || key == nil {
+		return nil, errors.New("gate CA key is not a supported signer")
 	}
 	return &GateCA{cert: caCert, key: key, cache: map[string]leafCert{}}, nil
 }
@@ -125,8 +123,6 @@ func (c *GateCA) CertFor(host string, now time.Time) (tls.Certificate, error) {
 	if err != nil {
 		return tls.Certificate{}, err
 	}
-	// The leaf chain must carry the CA so clients that only have the CA still
-	// verify a full path when the CA is an intermediate.
 	cert.Certificate = append(cert.Certificate, c.cert.Raw)
 	cert.Leaf, _ = x509.ParseCertificate(der)
 
@@ -136,9 +132,9 @@ func (c *GateCA) CertFor(host string, now time.Time) (tls.Certificate, error) {
 	return cert, nil
 }
 
-// SOCKS is the agent's entry point: a SOCKS5 server that ends TLS for the
-// requested hostname (minting a certificate from the gate CA), reads the HTTP
-// request and hands it to the gate door. The agent's client never knows.
+// SOCKS is the agent's entry point: a SOCKS5 server that ends TLS for gated
+// hostnames (minting a certificate from the gate CA) and hands the HTTP request
+// to the gate door; traffic to any other host is passed through untouched.
 type SOCKS struct {
 	CA   *GateCA
 	Door *Door
@@ -162,15 +158,39 @@ func (s *SOCKS) Serve(ln net.Listener) error {
 
 func (s *SOCKS) handle(conn net.Conn) {
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Time{})
 
-	br, err := s.negotiate(conn)
+	targetHost, targetPort, br, err := s.negotiate(conn)
 	if err != nil {
 		return
 	}
-	bc := &bufferedConn{Conn: conn, r: br}
 
-	tlsConn := tls.Server(bc, &tls.Config{
+	bc := &bufferedConn{Conn: conn, r: br}
+	sni, first, err := peekClientHelloSNI(bc)
+	if err != nil {
+		return
+	}
+	if n := bc.Buffered(); n > 0 {
+		extra := make([]byte, n)
+		if _, err := io.ReadFull(bc, extra); err != nil {
+			return
+		}
+		first = append(first, extra...)
+	}
+
+	host := sni
+	if host == "" {
+		host = targetHost
+	}
+	gated := s.Door != nil && s.Door.vault != nil && s.Door.vault.IsGatedHost(context.Background(), host)
+	if !gated {
+		s.passThrough(conn, targetHost, targetPort, first)
+		return
+	}
+	if sni == "" {
+		return
+	}
+
+	tlsConn := tls.Server(&replayConn{Conn: conn, buf: first}, &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		NextProtos: []string{"http/1.1"},
 		GetCertificate: func(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -187,11 +207,14 @@ func (s *SOCKS) handle(conn net.Conn) {
 	if err := tlsConn.Handshake(); err != nil {
 		return
 	}
-	host := strings.ToLower(strings.TrimSpace(tlsConn.ConnectionState().ServerName))
-	if host == "" {
+	gatedHost := strings.ToLower(strings.TrimSpace(tlsConn.ConnectionState().ServerName))
+	if gatedHost == "" {
 		return
 	}
+	s.serveGated(conn, tlsConn, gatedHost)
+}
 
+func (s *SOCKS) serveGated(raw net.Conn, tlsConn *tls.Conn, host string) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		standin := standinKey(r.Header)
 		if standin == "" {
@@ -215,7 +238,39 @@ func (s *SOCKS) handle(conn net.Conn) {
 			closeDone()
 		}
 	}
-	_ = srv.Serve(&oneConnListener{conn: tlsConn, addr: conn.LocalAddr(), done: done})
+	_ = srv.Serve(&oneConnListener{conn: tlsConn, addr: raw.LocalAddr(), done: done})
+	<-done
+}
+
+func (s *SOCKS) passThrough(conn net.Conn, host string, port int, first []byte) {
+	if host == "" || port == 0 {
+		return
+	}
+	upstream, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), 15*time.Second)
+	if err != nil {
+		return
+	}
+	defer upstream.Close()
+	if len(first) > 0 {
+		if _, err := upstream.Write(first); err != nil {
+			return
+		}
+	}
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(upstream, conn)
+		if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(conn, upstream)
+		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+		done <- struct{}{}
+	}()
 	<-done
 }
 
@@ -233,20 +288,19 @@ func standinKey(h http.Header) string {
 }
 
 // negotiate runs the SOCKS5 greeting, optional username/password auth and the
-// CONNECT request. Any target is accepted here because the gate — not this
-// server — dials the upstream; the target hostname comes from TLS SNI.
-func (s *SOCKS) negotiate(conn net.Conn) (*bufio.Reader, error) {
+// CONNECT request, returning the CONNECT target. No upstream is dialed here.
+func (s *SOCKS) negotiate(conn net.Conn) (string, int, *bufio.Reader, error) {
 	br := bufio.NewReader(conn)
 	hdr := make([]byte, 2)
 	if _, err := io.ReadFull(br, hdr); err != nil {
-		return nil, err
+		return "", 0, nil, err
 	}
 	if hdr[0] != 0x05 {
-		return nil, errors.New("not socks5")
+		return "", 0, nil, errors.New("not socks5")
 	}
 	methods := make([]byte, int(hdr[1]))
 	if _, err := io.ReadFull(br, methods); err != nil {
-		return nil, err
+		return "", 0, nil, err
 	}
 	needAuth := s.User != "" || s.Pass != ""
 	chosen := byte(0x00)
@@ -261,53 +315,65 @@ func (s *SOCKS) negotiate(conn net.Conn) (*bufio.Reader, error) {
 	}
 	if !offered {
 		_, _ = conn.Write([]byte{0x05, 0xff})
-		return nil, errors.New("no acceptable auth method")
+		return "", 0, nil, errors.New("no acceptable auth method")
 	}
 	if _, err := conn.Write([]byte{0x05, chosen}); err != nil {
-		return nil, err
+		return "", 0, nil, err
 	}
 	if needAuth {
 		if err := s.authRFC1929(conn, br); err != nil {
-			return nil, err
+			return "", 0, nil, err
 		}
 	}
 
 	req := make([]byte, 4)
 	if _, err := io.ReadFull(br, req); err != nil {
-		return nil, err
+		return "", 0, nil, err
 	}
 	if req[0] != 0x05 {
-		return nil, errors.New("bad request version")
+		return "", 0, nil, errors.New("bad request version")
 	}
 	if req[1] != 0x01 {
 		_, _ = conn.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-		return nil, errors.New("only CONNECT is supported")
+		return "", 0, nil, errors.New("only CONNECT is supported")
 	}
+	var host string
 	switch req[3] {
 	case 0x01:
-		if _, err := io.ReadFull(br, make([]byte, 4+2)); err != nil {
-			return nil, err
+		b := make([]byte, 4)
+		if _, err := io.ReadFull(br, b); err != nil {
+			return "", 0, nil, err
 		}
+		host = net.IP(b).String()
 	case 0x03:
-		lb := make([]byte, 1)
-		if _, err := io.ReadFull(br, lb); err != nil {
-			return nil, err
+		l := make([]byte, 1)
+		if _, err := io.ReadFull(br, l); err != nil {
+			return "", 0, nil, err
 		}
-		if _, err := io.ReadFull(br, make([]byte, int(lb[0])+2)); err != nil {
-			return nil, err
+		b := make([]byte, int(l[0]))
+		if _, err := io.ReadFull(br, b); err != nil {
+			return "", 0, nil, err
 		}
+		host = string(b)
 	case 0x04:
-		if _, err := io.ReadFull(br, make([]byte, 16+2)); err != nil {
-			return nil, err
+		b := make([]byte, 16)
+		if _, err := io.ReadFull(br, b); err != nil {
+			return "", 0, nil, err
 		}
+		host = net.IP(b).String()
 	default:
 		_, _ = conn.Write([]byte{0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-		return nil, errors.New("unsupported address type")
+		return "", 0, nil, errors.New("unsupported address type")
 	}
+	pb := make([]byte, 2)
+	if _, err := io.ReadFull(br, pb); err != nil {
+		return "", 0, nil, err
+	}
+	port := int(binary.BigEndian.Uint16(pb))
 	if _, err := conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
-		return nil, err
+		return "", 0, nil, err
 	}
-	return br, nil
+	return host, port, br, nil
 }
 
 func (s *SOCKS) authRFC1929(conn net.Conn, br *bufio.Reader) error {
@@ -342,14 +408,99 @@ func (s *SOCKS) authRFC1929(conn net.Conn, br *bufio.Reader) error {
 	return err
 }
 
-// bufferedConn keeps bytes already read by the SOCKS handshake available to
-// the TLS layer.
+// peekClientHelloSNI reads the first TLS record (if any) and returns the SNI
+// from the ClientHello together with every byte read, so the same bytes can be
+// replayed to either the TLS server or the upstream host.
+func peekClientHelloSNI(r io.Reader) (string, []byte, error) {
+	hdr := make([]byte, 5)
+	if _, err := io.ReadFull(r, hdr); err != nil {
+		return "", hdr[:0], err
+	}
+	if hdr[0] != 0x16 {
+		return "", hdr, nil
+	}
+	n := int(binary.BigEndian.Uint16(hdr[3:5]))
+	if n <= 0 || n > 65535 {
+		return "", hdr, nil
+	}
+	body := make([]byte, n)
+	if _, err := io.ReadFull(r, body); err != nil {
+		return "", hdr, err
+	}
+	all := append(append([]byte{}, hdr...), body...)
+	return parseSNI(body), all, nil
+}
+
+func parseSNI(body []byte) string {
+	if len(body) < 4+2+32 || body[0] != 0x01 {
+		return ""
+	}
+	p := 4 + 2 + 32
+	if p+1 > len(body) {
+		return ""
+	}
+	p += 1 + int(body[p])
+	if p+2 > len(body) {
+		return ""
+	}
+	p += 2 + int(binary.BigEndian.Uint16(body[p:p+2]))
+	if p+1 > len(body) {
+		return ""
+	}
+	p += 1 + int(body[p])
+	if p+2 > len(body) {
+		return ""
+	}
+	extLen := int(binary.BigEndian.Uint16(body[p : p+2]))
+	p += 2
+	end := p + extLen
+	if end > len(body) {
+		end = len(body)
+	}
+	for p+4 <= end {
+		et := binary.BigEndian.Uint16(body[p : p+2])
+		el := int(binary.BigEndian.Uint16(body[p+2 : p+4]))
+		p += 4
+		if p+el > end {
+			break
+		}
+		if et == 0x0000 && el >= 5 {
+			d := body[p : p+el]
+			typ := d[2]
+			nl := int(binary.BigEndian.Uint16(d[3:5]))
+			if typ == 0 && 5+nl <= len(d) {
+				return string(d[5 : 5+nl])
+			}
+			return ""
+		}
+		p += el
+	}
+	return ""
+}
+
+// replayConn serves already-read bytes first, then the underlying connection.
+type replayConn struct {
+	net.Conn
+	buf []byte
+}
+
+func (c *replayConn) Read(p []byte) (int, error) {
+	if len(c.buf) > 0 {
+		n := copy(p, c.buf)
+		c.buf = c.buf[n:]
+		return n, nil
+	}
+	return c.Conn.Read(p)
+}
+
+// bufferedConn keeps bytes already read by the SOCKS handshake available.
 type bufferedConn struct {
 	net.Conn
 	r *bufio.Reader
 }
 
 func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+func (c *bufferedConn) Buffered() int              { return c.r.Buffered() }
 
 // oneConnListener lets http.Serve drive one accepted connection, and blocks
 // until that connection is finished (done is closed by the server's ConnState

@@ -51,8 +51,8 @@ func TestStorePersistsCiphertextOutside(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A key box and a rule set: two blobs on disk.
-	if len(files) != 2 {
-		t.Fatalf("expected 2 store files, found %d", len(files))
+	// A key box, a rule set and the gated-host index: three blobs on disk.
+	if len(files) != 3 {
+		t.Fatalf("expected 3 store files, found %d", len(files))
 	}
 }

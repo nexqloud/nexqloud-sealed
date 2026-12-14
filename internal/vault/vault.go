@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"nexqloud-sealed/internal/derive/kdf"
@@ -163,6 +164,9 @@ func (v *Vault) SealKey(accountID, service string, envelope []byte) (string, err
 	if err := v.store.Put(context.Background(), boxStoreKey(accountID, service), rec); err != nil {
 		return "", err
 	}
+	if err := v.recordGatedHost(context.Background(), service); err != nil {
+		return "", err
+	}
 	return keyID, nil
 }
 
@@ -273,6 +277,48 @@ func boxStoreKey(accountID, service string) string {
 
 func rulesStoreKey(accountID string) string {
 	return "rules:" + accountID
+}
+
+// gatedHostsKey holds the set of service hostnames that have a sealed key;
+// the SOCKS listener uses it to tell gated hosts (TLS ended here, rules
+// enforced) from ordinary internet hosts (passed through untouched).
+const gatedHostsKey = "gated:hosts"
+
+// IsGatedHost reports whether host has a sealed key in this gate.
+func (v *Vault) IsGatedHost(ctx context.Context, host string) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		return false
+	}
+	raw, err := v.store.Get(ctx, gatedHostsKey)
+	if err != nil {
+		return false
+	}
+	var set map[string]bool
+	if json.Unmarshal(raw, &set) != nil {
+		return false
+	}
+	return set[host]
+}
+
+func (v *Vault) recordGatedHost(ctx context.Context, host string) error {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		return nil
+	}
+	set := map[string]bool{}
+	if raw, err := v.store.Get(ctx, gatedHostsKey); err == nil {
+		_ = json.Unmarshal(raw, &set)
+	}
+	if set[host] {
+		return nil
+	}
+	set[host] = true
+	b, err := json.Marshal(set)
+	if err != nil {
+		return err
+	}
+	return v.store.Put(ctx, gatedHostsKey, b)
 }
 
 func standinStoreKey(fingerprint string) string {
