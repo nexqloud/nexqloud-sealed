@@ -22,6 +22,8 @@ type ReceiptPing struct {
 	ReceiptID   string    `json:"receipt_id"`
 	// ApprovalID links a held call's record to the approval that decides it.
 	ApprovalID string `json:"approval_id,omitempty"`
+	// AgentID is the agent that made the call, when the stand-in named one.
+	AgentID string `json:"agent_id,omitempty"`
 	Status     int    `json:"status"`
 	Timestamp   time.Time `json:"timestamp"`
 	// Receipt is the full signed SwapReceipt (package + signature + attestation)

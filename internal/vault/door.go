@@ -47,6 +47,20 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if rec.AgentID != "" && d.vault.AgentBlocked(r.Context(), accountID, rec.AgentID) {
+		writeDecision(w, http.StatusForbidden, DecisionDeny)
+		d.vault.PushReceipt(r.Context(), ReceiptPing{
+			AccountID: accountID,
+			AgentID:   rec.AgentID,
+			Service:   service,
+			Method:    r.Method,
+			Path:      path,
+			Decision:  string(DecisionDeny),
+			Status:    http.StatusForbidden,
+		})
+		return
+	}
+
 	ruleYAML, err := d.vault.GetRule(r.Context(), rec.RuleID)
 	if err != nil {
 		// No (or unopenable) rule set: fail closed.
@@ -73,7 +87,7 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	decision := ruleSet.Evaluate(call)
 	var approvalID string
 	if decision == DecisionHold {
-		outcome, ap, err := d.vault.ResolveHold(r.Context(), accountID, rec.RuleID, service, call.Method, path, body)
+		outcome, ap, err := d.vault.ResolveHold(r.Context(), accountID, rec.RuleID, service, call.Method, path, body, rec.AgentID)
 		if err != nil {
 			slog.Error("gate approval hold failed", "error", err)
 			http.Error(w, `{"error":"gate approval failed"}`, http.StatusBadGateway)
@@ -93,7 +107,7 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var rawReceipt json.RawMessage
 	switch decision {
 	case DecisionAllow:
-		result, err := d.vault.Swap(r.Context(), accountID, service, call.Method, service, path, firstHeaders(call.Headers), body, ruleSetHash)
+		result, err := d.vault.Swap(r.Context(), accountID, service, call.Method, service, path, firstHeaders(call.Headers), body, ruleSetHash, rec.AgentID)
 		if err != nil {
 			slog.Error("gate swap failed", "error", err)
 			http.Error(w, `{"error":"gate upstream failed"}`, http.StatusBadGateway)
@@ -122,6 +136,7 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	d.vault.PushReceipt(r.Context(), ReceiptPing{
 		AccountID:   accountID,
+		AgentID:     rec.AgentID,
 		Service:     service,
 		Method:      r.Method,
 		Path:        path,

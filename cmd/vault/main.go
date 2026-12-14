@@ -43,6 +43,7 @@ func main() {
 	mux.HandleFunc("/v1/keys", srv.requireReady(srv.handleKeys))
 	mux.HandleFunc("/v1/rules", srv.requireReady(srv.handleRules))
 	mux.HandleFunc("/v1/standins", srv.requireReady(srv.handleStandins))
+	mux.HandleFunc("/v1/agents/blocked", srv.requireReady(srv.handleAgentBlocked))
 	mux.HandleFunc("/v1/approvals", srv.requireReady(srv.handleApprovals))
 	mux.HandleFunc("/v1/approvals/decide", srv.requireReady(srv.handleApprovalDecide))
 	mux.Handle("/gate", srv.requireReady(srv.handleGate))
@@ -303,6 +304,7 @@ func (s *server) handleStandins(w http.ResponseWriter, r *http.Request) {
 		AccountID  string `json:"account_id"`
 		RuleID     string `json:"rule_id"`
 		StandinKey string `json:"standin_key"`
+		AgentID    string `json:"agent_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
@@ -312,9 +314,37 @@ func (s *server) handleStandins(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "account_id and standin_key are required", http.StatusBadRequest)
 		return
 	}
-	if err := s.vault.RegisterStandin(r.Context(), req.StandinKey, req.AccountID, req.RuleID); err != nil {
+	if err := s.vault.RegisterStandin(r.Context(), req.StandinKey, req.AccountID, req.RuleID, req.AgentID); err != nil {
 		log.Printf("register standin: %v", err)
 		http.Error(w, "could not register stand-in", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleAgentBlocked records whether an agent's calls are refused at the door.
+// PUT /v1/agents/blocked {account_id, agent_id, blocked}
+func (s *server) handleAgentBlocked(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPut && r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		AccountID string `json:"account_id"`
+		AgentID   string `json:"agent_id"`
+		Blocked   bool   `json:"blocked"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if req.AccountID == "" || req.AgentID == "" {
+		http.Error(w, "account_id and agent_id are required", http.StatusBadRequest)
+		return
+	}
+	if err := s.vault.SetAgentBlocked(r.Context(), req.AccountID, req.AgentID, req.Blocked); err != nil {
+		log.Printf("set agent blocked: %v", err)
+		http.Error(w, "could not set agent blocked", http.StatusInternalServerError)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

@@ -17,6 +17,7 @@ import (
 type Approval struct {
 	ID          string     `json:"id"`
 	AccountID   string     `json:"account_id"`
+	AgentID     string     `json:"agent_id,omitempty"`
 	RuleID      string     `json:"rule_id"`
 	Service     string     `json:"service"`
 	Method      string     `json:"method"`
@@ -104,7 +105,11 @@ func (v *Vault) saveApproval(ctx context.Context, ap Approval) error {
 // the exact request is consumed now, and the call proceeds as allow), or
 // "denied" (a prior refusal for the exact request still stands). A new
 // approval is created when no live one matches.
-func (v *Vault) ResolveHold(ctx context.Context, accountID, ruleID, service, method, path string, body []byte) (string, Approval, error) {
+func (v *Vault) ResolveHold(ctx context.Context, accountID, ruleID, service, method, path string, body []byte, agentID ...string) (string, Approval, error) {
+	agent := ""
+	if len(agentID) > 0 {
+		agent = agentID[0]
+	}
 	fp := RequestFingerprint(accountID, service, method, path, body)
 	now := time.Now().UTC()
 
@@ -146,6 +151,7 @@ func (v *Vault) ResolveHold(ctx context.Context, accountID, ruleID, service, met
 	ap := Approval{
 		ID:          idBytes,
 		AccountID:   accountID,
+		AgentID:     agent,
 		RuleID:      ruleID,
 		Service:     service,
 		Method:      method,

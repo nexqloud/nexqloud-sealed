@@ -192,7 +192,11 @@ func (v *Vault) SealKeyWithID(accountID, service string, envelope []byte, keyID 
 // forwards over TLS, and signs a receipt. It is addressed by account and service
 // (what the gate's door knows), not by the key id. The box is fetched from the
 // outside store on every call, so the vault holds no key material between calls.
-func (v *Vault) Swap(ctx context.Context, accountID, service, method, targetHost, path string, headers map[string]string, body []byte, ruleSetHash string) (SwapResult, error) {
+func (v *Vault) Swap(ctx context.Context, accountID, service, method, targetHost, path string, headers map[string]string, body []byte, ruleSetHash string, agentID ...string) (SwapResult, error) {
+	agent := ""
+	if len(agentID) > 0 {
+		agent = agentID[0]
+	}
 	raw, err := v.store.Get(ctx, boxStoreKey(accountID, service))
 	if err != nil {
 		return SwapResult{}, fmt.Errorf("vault: no sealed key for service %q", service)
@@ -239,7 +243,7 @@ func (v *Vault) Swap(ctx context.Context, accountID, service, method, targetHost
 		}
 	}
 
-	rcpt, err := v.signReceipt(box, method, targetHost, path, resp.StatusCode, ruleSetHash)
+	rcpt, err := v.signReceipt(box, method, targetHost, path, resp.StatusCode, ruleSetHash, agent)
 	if err != nil {
 		return SwapResult{}, err
 	}
@@ -364,6 +368,8 @@ func (v *Vault) GetRule(ctx context.Context, accountID string) ([]byte, error) {
 type StandinRecord struct {
 	AccountID string `json:"account_id"`
 	RuleID    string `json:"rule_id"`
+	// AgentID is who is calling (a SealedBox agent name); empty for legacy stand-ins.
+	AgentID string `json:"agent_id,omitempty"`
 }
 
 // LookupStandin resolves a stand-in (gate) key to its record inside the gate.
@@ -385,17 +391,43 @@ func (v *Vault) LookupStandin(ctx context.Context, standin string) (StandinRecor
 	return StandinRecord{AccountID: account, RuleID: account}, nil
 }
 
-// RegisterStandin records a stand-in key's fingerprint -> (account, rule set).
+// RegisterStandin records a stand-in key's fingerprint -> (account, rule set, agent).
 // RuleID defaults to the account, which is how pre-secret rule sets were keyed.
-func (v *Vault) RegisterStandin(ctx context.Context, standin, accountID, ruleID string) error {
+func (v *Vault) RegisterStandin(ctx context.Context, standin, accountID, ruleID string, agentID ...string) error {
 	if ruleID == "" {
 		ruleID = accountID
 	}
-	raw, err := json.Marshal(StandinRecord{AccountID: accountID, RuleID: ruleID})
+	agent := ""
+	if len(agentID) > 0 {
+		agent = agentID[0]
+	}
+	raw, err := json.Marshal(StandinRecord{AccountID: accountID, RuleID: ruleID, AgentID: agent})
 	if err != nil {
 		return err
 	}
 	return v.store.Put(ctx, standinStoreKey(standinFingerprint(standin)), raw)
+}
+
+func blockedKey(accountID, agentID string) string {
+	return "blocked:" + accountID + "\x00" + agentID
+}
+
+// SetAgentBlocked records whether an agent's calls are refused at the door.
+func (v *Vault) SetAgentBlocked(ctx context.Context, accountID, agentID string, blocked bool) error {
+	val := "0"
+	if blocked {
+		val = "1"
+	}
+	return v.store.Put(ctx, blockedKey(accountID, agentID), []byte(val))
+}
+
+// AgentBlocked reports whether the agent is blocked for this account.
+func (v *Vault) AgentBlocked(ctx context.Context, accountID, agentID string) bool {
+	if accountID == "" || agentID == "" {
+		return false
+	}
+	raw, err := v.store.Get(ctx, blockedKey(accountID, agentID))
+	return err == nil && string(raw) == "1"
 }
 
 func newID(prefix string) (string, error) {

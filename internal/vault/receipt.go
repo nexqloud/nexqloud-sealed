@@ -29,7 +29,7 @@ type SwapReceipt struct {
 	LogIndex    string                   `json:"log_index,omitempty"`
 }
 
-func (v *Vault) signReceipt(box Box, method, targetHost, path string, status int, ruleSetHash string) (SwapReceipt, error) {
+func (v *Vault) signReceipt(box Box, method, targetHost, path string, status int, ruleSetHash, agentID string) (SwapReceipt, error) {
 	nonce := make([]byte, 32)
 	if _, err := rand.Read(nonce); err != nil {
 		return SwapReceipt{}, err
@@ -50,6 +50,9 @@ func (v *Vault) signReceipt(box Box, method, targetHost, path string, status int
 		"decision":            DecisionAllow,
 		"rule_set_hash":       ruleSetHash,
 		"enclave_measurement": v.measurementHex,
+	}
+	if agentID != "" {
+		pkg["agent_id"] = agentID
 	}
 
 	canonical, err := receipt.Canonicalize(pkg)
