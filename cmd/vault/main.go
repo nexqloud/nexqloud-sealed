@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -63,9 +64,46 @@ func main() {
 	}
 	srv.vault = v
 	srv.door = vault.NewDoor(v)
+	if err := startSOCKS(srv.door); err != nil {
+		log.Fatalf("socks5: %v", err)
+	}
 	srv.ready.Store(true)
 	log.Printf("sealed-vault ready (dev=%v, measurement=%s)", devmode.Enabled(), v.Measurement())
 	select {}
+}
+
+// startSOCKS runs the SOCKS5 listener the agent's traffic reaches (via E2B's
+// egressProxy). Off unless NEXQLOUD_SOCKS_ADDR and the gate CA are set.
+func startSOCKS(door *vault.Door) error {
+	addr := strings.TrimSpace(os.Getenv("NEXQLOUD_SOCKS_ADDR"))
+	if addr == "" {
+		return nil
+	}
+	caCert, err := certMaterial("NEXQLOUD_GATE_CA_CERT", "NEXQLOUD_GATE_CA_CERT_B64")
+	if err != nil {
+		return err
+	}
+	caKey, err := certMaterial("NEXQLOUD_GATE_CA_KEY", "NEXQLOUD_GATE_CA_KEY_B64")
+	if err != nil {
+		return err
+	}
+	if len(caCert) == 0 || len(caKey) == 0 {
+		return fmt.Errorf("NEXQLOUD_SOCKS_ADDR set but no gate CA (NEXQLOUD_GATE_CA_CERT/_KEY)")
+	}
+	ca, err := vault.NewGateCA(caCert, caKey)
+	if err != nil {
+		return err
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	socks := vault.NewSOCKS(ca, door,
+		strings.TrimSpace(os.Getenv("NEXQLOUD_SOCKS_USER")),
+		strings.TrimSpace(os.Getenv("NEXQLOUD_SOCKS_PASS")))
+	log.Printf("sealed-vault socks5 listening on %s", addr)
+	go func() { log.Fatal(socks.Serve(ln)) }()
+	return nil
 }
 
 func envOr(key, fallback string) string {
