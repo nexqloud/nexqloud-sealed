@@ -38,6 +38,27 @@ func NewSealKey() (*ecdh.PrivateKey, error) {
 	return ecdh.P256().GenerateKey(rand.Reader)
 }
 
+// DeriveSealKey derives the vault's seal key from its stable material (operator
+// seed, chip secret, measurement binding). The same vault on the same hardware
+// with the same measurement always gets the same seal key, so /attest's
+// seal_pubkey is stable and envelopes sealed to it stay openable across
+// restarts.
+func DeriveSealKey(seed, chip, attestBind []byte) (*ecdh.PrivateKey, error) {
+	ikm := append(append([]byte{}, seed...), chip...)
+	for i := 0; i < 32; i++ {
+		info := fmt.Sprintf("sealed-vault-seal/1|%d", i)
+		key, err := hkdf.Key(sha256.New, ikm, attestBind, info, 32)
+		if err != nil {
+			return nil, err
+		}
+		priv, err := ecdh.P256().NewPrivateKey(key)
+		if err == nil {
+			return priv, nil
+		}
+	}
+	return nil, errors.New("could not derive a valid seal key")
+}
+
 func PublicBytes(priv *ecdh.PrivateKey) []byte {
 	return priv.PublicKey().Bytes()
 }

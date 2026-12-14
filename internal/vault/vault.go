@@ -98,7 +98,7 @@ func New() (*Vault, error) {
 	}
 	attestBind := material.AttestBindFromMeasurement(measurement)
 
-	sealPriv, err := NewSealKey()
+	sealPriv, err := DeriveSealKey(seed, chip, attestBind)
 	if err != nil {
 		return nil, err
 	}
