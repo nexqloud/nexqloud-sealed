@@ -221,6 +221,7 @@ func (s *server) handleKeys(w http.ResponseWriter, r *http.Request) {
 		AccountID  string `json:"account_id"`
 		Service    string `json:"service"`
 		Ciphertext string `json:"ciphertext"`
+		KeyID      string `json:"key_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
@@ -235,7 +236,7 @@ func (s *server) handleKeys(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "ciphertext must be base64", http.StatusBadRequest)
 		return
 	}
-	keyID, err := s.vault.SealKey(req.AccountID, req.Service, envelope)
+	keyID, err := s.vault.SealKeyWithID(req.AccountID, req.Service, envelope, req.KeyID)
 	if err != nil {
 		log.Printf("seal key: %v", err)
 		http.Error(w, "could not seal key", http.StatusBadRequest)

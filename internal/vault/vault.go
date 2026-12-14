@@ -160,9 +160,18 @@ func claimHash(accountID string) []byte {
 // The envelope is already ciphertext sealed to this vault's public key; only the
 // vault's private half opens it, and the vault decrypts it only on a swap.
 func (v *Vault) SealKey(accountID, service string, envelope []byte) (string, error) {
-	keyID, err := newID("key_")
-	if err != nil {
-		return "", err
+	return v.SealKeyWithID(accountID, service, envelope, "")
+}
+
+// SealKeyWithID stores the sealed envelope under an explicit key id when given
+// (so the control plane's re-provisioning is idempotent), else a new one.
+func (v *Vault) SealKeyWithID(accountID, service string, envelope []byte, keyID string) (string, error) {
+	if keyID == "" {
+		var err error
+		keyID, err = newID("key_")
+		if err != nil {
+			return "", err
+		}
 	}
 	rec, err := json.Marshal(boxRecord{KeyID: keyID, Ciphertext: base64.StdEncoding.EncodeToString(envelope)})
 	if err != nil {
