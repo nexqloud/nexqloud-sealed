@@ -63,6 +63,10 @@ func main() {
 		log.Fatalf("init vault: %v", err)
 	}
 	srv.vault = v
+	if ingestURL := strings.TrimSpace(os.Getenv("NEXQLOUD_CP_INGEST_URL")); ingestURL != "" {
+		v.SetIngest(ingestURL, strings.TrimSpace(os.Getenv("NEXQLOUD_CP_INGEST_TOKEN")))
+		log.Printf("gate receipts pushed to %s", ingestURL)
+	}
 	srv.door = vault.NewDoor(v)
 	if err := startSOCKS(srv.door); err != nil {
 		log.Fatalf("socks5: %v", err)

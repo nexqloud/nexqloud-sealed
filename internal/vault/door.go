@@ -70,7 +70,10 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Body:      body,
 	}
 
-	switch ruleSet.Evaluate(call) {
+	decision := ruleSet.Evaluate(call)
+	receiptID := ""
+	status := 0
+	switch decision {
 	case DecisionAllow:
 		result, err := d.vault.Swap(r.Context(), accountID, service, call.Method, service, path, firstHeaders(call.Headers), body, ruleSetHash)
 		if err != nil {
@@ -78,16 +81,34 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"error":"gate upstream failed"}`, http.StatusBadGateway)
 			return
 		}
+		status = result.Status
+		if id, ok := result.Receipt.Package["receipt_id"].(string); ok {
+			receiptID = id
+		}
 		writeSwapResult(w, result)
 	case DecisionHold:
-		writeDecision(w, http.StatusPreconditionRequired, DecisionHold)
+		status = http.StatusPreconditionRequired
+		writeDecision(w, status, DecisionHold)
 	case DecisionLimit:
-		writeDecision(w, http.StatusTooManyRequests, DecisionLimit)
+		status = http.StatusTooManyRequests
+		writeDecision(w, status, DecisionLimit)
 	case DecisionStopped:
-		writeDecision(w, http.StatusLocked, DecisionStopped)
+		status = http.StatusLocked
+		writeDecision(w, status, DecisionStopped)
 	default:
-		writeDecision(w, http.StatusForbidden, DecisionDeny)
+		status = http.StatusForbidden
+		writeDecision(w, status, DecisionDeny)
 	}
+	d.vault.PushReceipt(r.Context(), ReceiptPing{
+		AccountID:   accountID,
+		Service:     service,
+		Method:      r.Method,
+		Path:        path,
+		Decision:    string(decision),
+		RuleSetHash: ruleSetHash,
+		ReceiptID:   receiptID,
+		Status:      status,
+	})
 }
 
 func (d *Door) resolveAccount(w http.ResponseWriter, r *http.Request) (StandinRecord, bool) {

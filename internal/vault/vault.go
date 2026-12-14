@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"nexqloud-sealed/internal/derive/kdf"
@@ -53,6 +54,11 @@ type Vault struct {
 	measurementHex string
 
 	httpClient *http.Client
+
+	ingestMu     sync.Mutex
+	ingestURL    string
+	ingestToken  string
+	ingestClient *http.Client
 
 	store Store
 }
@@ -116,6 +122,7 @@ func New() (*Vault, error) {
 		attestBind:     attestBind,
 		measurementHex: measurementHex,
 		httpClient:     &http.Client{Timeout: 30 * time.Second},
+		ingestClient:   &http.Client{Timeout: 8 * time.Second},
 		store:          store,
 	}, nil
 }

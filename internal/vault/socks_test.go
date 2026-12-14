@@ -271,3 +271,39 @@ func TestSOCKSPassThroughUngatedHost(t *testing.T) {
 		t.Fatalf("pass-through got %d %q", resp.StatusCode, body)
 	}
 }
+
+func TestDoorPushesReceiptPing(t *testing.T) {
+	t.Setenv("NEXQLOUD_DEV", "1")
+	pings := make(chan ReceiptPing, 1)
+	recv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p ReceiptPing
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		if r.Header.Get("X-Ingest-Token") != "tok" {
+			t.Errorf("bad ingest token %q", r.Header.Get("X-Ingest-Token"))
+		}
+		pings <- p
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer recv.Close()
+
+	v, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.SetIngest(recv.URL, "tok")
+	pub, _ := ParseSealPublicKey(v.SealPublicKey())
+	env, _ := WrapKey(pub, []byte("k"))
+	keyID, _ := v.SealKey("acct1", "api.stripe.com", env)
+	_ = v.SetRule(context.Background(), keyID, []byte("rules:\n  - decision: deny\n"))
+	_ = v.RegisterStandin(context.Background(), "sbk_live_x", "acct1", keyID)
+	door := NewDoor(v)
+	doGated(door, "sbk_live_x", "api.stripe.com", http.MethodPost, "/v1/refunds", "{}")
+	select {
+	case p := <-pings:
+		if p.Decision != "deny" || p.AccountID != "acct1" || p.Service != "api.stripe.com" || p.Method != "POST" {
+			t.Fatalf("ping = %+v", p)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no receipt ping arrived")
+	}
+}
