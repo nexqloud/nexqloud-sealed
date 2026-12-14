@@ -73,6 +73,7 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	decision := ruleSet.Evaluate(call)
 	receiptID := ""
 	status := 0
+	var rawReceipt json.RawMessage
 	switch decision {
 	case DecisionAllow:
 		result, err := d.vault.Swap(r.Context(), accountID, service, call.Method, service, path, firstHeaders(call.Headers), body, ruleSetHash)
@@ -84,6 +85,9 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		status = result.Status
 		if id, ok := result.Receipt.Package["receipt_id"].(string); ok {
 			receiptID = id
+		}
+		if b, err := json.Marshal(result.Receipt); err == nil {
+			rawReceipt = b
 		}
 		writeSwapResult(w, result)
 	case DecisionHold:
@@ -108,6 +112,7 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		RuleSetHash: ruleSetHash,
 		ReceiptID:   receiptID,
 		Status:      status,
+		Receipt:     rawReceipt,
 	})
 }
 

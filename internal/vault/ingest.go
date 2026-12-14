@@ -22,6 +22,9 @@ type ReceiptPing struct {
 	ReceiptID   string    `json:"receipt_id"`
 	Status      int       `json:"status"`
 	Timestamp   time.Time `json:"timestamp"`
+	// Receipt is the full signed SwapReceipt (package + signature + attestation)
+	// for an allowed call, so Activity can show and verify it later.
+	Receipt json.RawMessage `json:"receipt,omitempty"`
 }
 
 func (v *Vault) SetIngest(url, token string) {
