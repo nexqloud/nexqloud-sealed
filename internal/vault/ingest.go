@@ -20,7 +20,9 @@ type ReceiptPing struct {
 	Decision    string    `json:"decision"`
 	RuleSetHash string    `json:"rule_set_hash"`
 	ReceiptID   string    `json:"receipt_id"`
-	Status      int       `json:"status"`
+	// ApprovalID links a held call's record to the approval that decides it.
+	ApprovalID string `json:"approval_id,omitempty"`
+	Status     int    `json:"status"`
 	Timestamp   time.Time `json:"timestamp"`
 	// Receipt is the full signed SwapReceipt (package + signature + attestation)
 	// for an allowed call, so Activity can show and verify it later.

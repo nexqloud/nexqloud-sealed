@@ -128,6 +128,7 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Decision:    string(decision),
 		RuleSetHash: ruleSetHash,
 		ReceiptID:   receiptID,
+		ApprovalID:  approvalID,
 		Status:      status,
 		Receipt:     rawReceipt,
 	})
