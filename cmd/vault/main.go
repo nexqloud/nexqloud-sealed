@@ -219,21 +219,26 @@ func (s *server) handleRules(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		AccountID string `json:"account_id"`
+		RuleID    string `json:"rule_id"`
 		Rule      string `json:"rule"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
-	if req.AccountID == "" || req.Rule == "" {
-		http.Error(w, "account_id and rule are required", http.StatusBadRequest)
+	ruleID := req.RuleID
+	if ruleID == "" {
+		ruleID = req.AccountID
+	}
+	if ruleID == "" || req.Rule == "" {
+		http.Error(w, "account_id or rule_id, and rule, are required", http.StatusBadRequest)
 		return
 	}
 	if _, err := vault.ParseRules([]byte(req.Rule)); err != nil {
 		http.Error(w, "invalid rule: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := s.vault.SetRule(r.Context(), req.AccountID, []byte(req.Rule)); err != nil {
+	if err := s.vault.SetRule(r.Context(), ruleID, []byte(req.Rule)); err != nil {
 		log.Printf("set rule: %v", err)
 		http.Error(w, "could not set rule", http.StatusInternalServerError)
 		return
@@ -250,6 +255,7 @@ func (s *server) handleStandins(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		AccountID  string `json:"account_id"`
+		RuleID     string `json:"rule_id"`
 		StandinKey string `json:"standin_key"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -260,7 +266,7 @@ func (s *server) handleStandins(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "account_id and standin_key are required", http.StatusBadRequest)
 		return
 	}
-	if err := s.vault.RegisterStandin(r.Context(), req.StandinKey, req.AccountID); err != nil {
+	if err := s.vault.RegisterStandin(r.Context(), req.StandinKey, req.AccountID, req.RuleID); err != nil {
 		log.Printf("register standin: %v", err)
 		http.Error(w, "could not register stand-in", http.StatusInternalServerError)
 		return

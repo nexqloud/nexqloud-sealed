@@ -25,10 +25,11 @@ func NewDoor(v *Vault) *Door {
 // the stand-in key travels in X-API-Key, the target host/path in X-Gate-Host
 // and X-Gate-Path.
 func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	accountID, ok := d.resolveAccount(w, r)
+	rec, ok := d.resolveAccount(w, r)
 	if !ok {
 		return
 	}
+	accountID := rec.AccountID
 
 	service := r.Header.Get("X-Gate-Host")
 	if service == "" {
@@ -46,7 +47,7 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ruleYAML, err := d.vault.GetRule(r.Context(), accountID)
+	ruleYAML, err := d.vault.GetRule(r.Context(), rec.RuleID)
 	if err != nil {
 		// No (or unopenable) rule set: fail closed.
 		writeDecision(w, http.StatusForbidden, DecisionDeny)
@@ -89,19 +90,19 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (d *Door) resolveAccount(w http.ResponseWriter, r *http.Request) (string, bool) {
+func (d *Door) resolveAccount(w http.ResponseWriter, r *http.Request) (StandinRecord, bool) {
 	key := r.Header.Get("X-API-Key")
 	if key == "" {
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-		return "", false
+		return StandinRecord{}, false
 	}
-	accountID, err := d.vault.LookupStandin(r.Context(), key)
+	rec, err := d.vault.LookupStandin(r.Context(), key)
 	if err != nil {
 		slog.Warn("gate unknown stand-in key")
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-		return "", false
+		return StandinRecord{}, false
 	}
-	return accountID, true
+	return rec, true
 }
 
 func firstHeaders(h http.Header) map[string]string {

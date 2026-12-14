@@ -62,7 +62,7 @@ rules:
 	if err := v.SetRule(context.Background(), "acct1", rules); err != nil {
 		t.Fatalf("set rule: %v", err)
 	}
-	if err := v.RegisterStandin(context.Background(), "sbk_live_testkey", "acct1"); err != nil {
+	if err := v.RegisterStandin(context.Background(), "sbk_live_testkey", "acct1", "acct1"); err != nil {
 		t.Fatalf("register standin: %v", err)
 	}
 

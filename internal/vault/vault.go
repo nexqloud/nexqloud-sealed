@@ -295,20 +295,43 @@ func (v *Vault) GetRule(ctx context.Context, accountID string) ([]byte, error) {
 	return v.store.Get(ctx, rulesStoreKey(accountID))
 }
 
-// LookupStandin resolves a stand-in (gate) key to its account inside the gate.
-// Only the fingerprint of the key is stored, so the store never holds the key
-// itself.
-func (v *Vault) LookupStandin(ctx context.Context, standin string) (string, error) {
-	account, err := v.store.Get(ctx, standinStoreKey(standinFingerprint(standin)))
-	if err != nil {
-		return "", err
-	}
-	return string(account), nil
+// StandinRecord is what a stand-in (gate) key resolves to inside the gate: the
+// account whose sealed key it may use, and the rule set that governs its calls.
+type StandinRecord struct {
+	AccountID string `json:"account_id"`
+	RuleID    string `json:"rule_id"`
 }
 
-// RegisterStandin records a stand-in key's fingerprint -> account mapping.
-func (v *Vault) RegisterStandin(ctx context.Context, standin, accountID string) error {
-	return v.store.Put(ctx, standinStoreKey(standinFingerprint(standin)), []byte(accountID))
+// LookupStandin resolves a stand-in (gate) key to its record inside the gate.
+// Only the fingerprint of the key is stored, so the store never holds the key
+// itself. Legacy records store the account id as plain text.
+func (v *Vault) LookupStandin(ctx context.Context, standin string) (StandinRecord, error) {
+	raw, err := v.store.Get(ctx, standinStoreKey(standinFingerprint(standin)))
+	if err != nil {
+		return StandinRecord{}, err
+	}
+	var rec StandinRecord
+	if json.Unmarshal(raw, &rec) == nil && rec.AccountID != "" {
+		if rec.RuleID == "" {
+			rec.RuleID = rec.AccountID
+		}
+		return rec, nil
+	}
+	account := string(raw)
+	return StandinRecord{AccountID: account, RuleID: account}, nil
+}
+
+// RegisterStandin records a stand-in key's fingerprint -> (account, rule set).
+// RuleID defaults to the account, which is how pre-secret rule sets were keyed.
+func (v *Vault) RegisterStandin(ctx context.Context, standin, accountID, ruleID string) error {
+	if ruleID == "" {
+		ruleID = accountID
+	}
+	raw, err := json.Marshal(StandinRecord{AccountID: accountID, RuleID: ruleID})
+	if err != nil {
+		return err
+	}
+	return v.store.Put(ctx, standinStoreKey(standinFingerprint(standin)), raw)
 }
 
 func newID(prefix string) (string, error) {
