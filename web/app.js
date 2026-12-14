@@ -348,6 +348,13 @@ const RECEIPT_TYPE_INFO = {
     subtitle:
       'Issued per inference request. Attests prompt and response hashes, enclave measurement, model commitment, and optional freshness nonce.',
   },
+  'sealed-gate-swap/1': {
+    kind: 'Gate swap',
+    accent: 'derivation',
+    title: 'Sealed Gate Swap Receipt',
+    subtitle:
+      'Issued per gated call. Attests the rule decision and rule-set hash, the sealed key swap inside AMD SEV-SNP, and the upstream response.',
+  },
 };
 
 function receiptTypeInfo(receipt) {
