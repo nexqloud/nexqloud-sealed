@@ -1,0 +1,20 @@
+[Unit]
+Description=SealedBox measured vault (SNP guest, measured initrd)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/sealed-vault-initrd/run-vault-initrd.sh
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+Environment=VAULT_DIR=/opt/sealed-vault-initrd
+Environment=VAULT_TAP=tap-sv0
+Environment=VAULT_BRIDGE=nat_virbr0
+Environment=VAULT_SERIAL_LOG=/var/log/sealed-vault-initrd.log
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
