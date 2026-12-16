@@ -57,6 +57,8 @@ func main() {
 	controlMux.HandleFunc("/v1/approvals", srv.requireReady(requireControlToken(srv.handleApprovals)))
 	controlMux.HandleFunc("/v1/approvals/decide", srv.requireReady(requireControlToken(srv.handleApprovalDecide)))
 	controlMux.Handle("/gate", srv.requireReady(requireControlToken(srv.handleGate)))
+	controlMux.HandleFunc("/v1/chipsecrets", srv.requireReady(requireControlToken(srv.handleChipSecrets)))
+	controlMux.HandleFunc("/v1/tls/cert", srv.requireReady(requireControlToken(srv.handleTLSCert)))
 
 	mainMux := publicMux
 	controlAddr := strings.TrimSpace(os.Getenv("NEXQLOUD_VAULT_CONTROL_ADDR"))
@@ -72,7 +74,23 @@ func main() {
 		}()
 	}
 
-	tlsConfig, _, err := loadTLSConfig()
+	v, err := vault.New()
+	if err != nil {
+		log.Fatalf("init vault: %v", err)
+	}
+	srv.vault = v
+	if ingestURL := strings.TrimSpace(os.Getenv("NEXQLOUD_CP_INGEST_URL")); ingestURL != "" {
+		v.SetIngest(ingestURL, strings.TrimSpace(os.Getenv("NEXQLOUD_CP_INGEST_TOKEN")))
+		log.Printf("gate receipts pushed to %s", ingestURL)
+	}
+	hosts := strings.Split(strings.TrimSpace(os.Getenv("NEXQLOUD_VAULT_HOST")), ",")
+	chipSecrets, err := v.EnsureChipSecrets(hosts)
+	if err != nil {
+		log.Fatalf("chip secrets: %v", err)
+	}
+	log.Printf("chip secrets ready: gate_ca=%v tls_cert=%v", chipSecrets.GateCACertPEM != "", chipSecrets.TLSCertPEM != "")
+
+	tlsConfig, _, err := loadTLSConfig(v)
 	if err != nil {
 		log.Fatalf("tls config: %v", err)
 	}
@@ -86,17 +104,8 @@ func main() {
 		log.Fatal(s.ListenAndServe())
 	}()
 
-	v, err := vault.New()
-	if err != nil {
-		log.Fatalf("init vault: %v", err)
-	}
-	srv.vault = v
-	if ingestURL := strings.TrimSpace(os.Getenv("NEXQLOUD_CP_INGEST_URL")); ingestURL != "" {
-		v.SetIngest(ingestURL, strings.TrimSpace(os.Getenv("NEXQLOUD_CP_INGEST_TOKEN")))
-		log.Printf("gate receipts pushed to %s", ingestURL)
-	}
 	srv.door = vault.NewDoor(v)
-	if err := startSOCKS(srv.door); err != nil {
+	if err := startSOCKS(srv.door, v); err != nil {
 		log.Fatalf("socks5: %v", err)
 	}
 	srv.ready.Store(true)
@@ -106,21 +115,14 @@ func main() {
 
 // startSOCKS runs the SOCKS5 listener the agent's traffic reaches (via E2B's
 // egressProxy). Off unless NEXQLOUD_SOCKS_ADDR and the gate CA are set.
-func startSOCKS(door *vault.Door) error {
+func startSOCKS(door *vault.Door, v *vault.Vault) error {
 	addr := strings.TrimSpace(os.Getenv("NEXQLOUD_SOCKS_ADDR"))
 	if addr == "" {
 		return nil
 	}
-	caCert, err := certMaterial("NEXQLOUD_GATE_CA_CERT", "NEXQLOUD_GATE_CA_CERT_B64")
+	caCert, caKey, err := v.GateCAKeyPair()
 	if err != nil {
-		return err
-	}
-	caKey, err := certMaterial("NEXQLOUD_GATE_CA_KEY", "NEXQLOUD_GATE_CA_KEY_B64")
-	if err != nil {
-		return err
-	}
-	if len(caCert) == 0 || len(caKey) == 0 {
-		return fmt.Errorf("NEXQLOUD_SOCKS_ADDR set but no gate CA (NEXQLOUD_GATE_CA_CERT/_KEY)")
+		return fmt.Errorf("gate CA from chip store: %w", err)
 	}
 	ca, err := vault.NewGateCA(caCert, caKey)
 	if err != nil {
@@ -171,7 +173,7 @@ func requireControlToken(next http.HandlerFunc) http.HandlerFunc {
 func mergeMux(public, control *http.ServeMux) *http.ServeMux {
 	out := http.NewServeMux()
 	out.Handle("/", public)
-	for _, path := range []string{"/v1/keys", "/v1/rules", "/v1/standins", "/v1/agents/blocked", "/v1/approvals", "/v1/approvals/decide", "/gate"} {
+	for _, path := range []string{"/v1/keys", "/v1/rules", "/v1/standins", "/v1/agents/blocked", "/v1/approvals", "/v1/approvals/decide", "/v1/chipsecrets", "/v1/tls/cert", "/gate"} {
 		p := path
 		out.HandleFunc(p, func(w http.ResponseWriter, r *http.Request) {
 			control.ServeHTTP(w, r)
@@ -184,12 +186,8 @@ func mergeMux(public, control *http.ServeMux) *http.ServeMux {
 // TLS env means plain HTTP, which is the dev/POC posture. Certs arrive either as
 // file paths (<VAR>) or base64 (<VAR>_B64) — the base64 form is what a Kata SNP
 // guest uses, since shared_fs=none cannot mount host files.
-func loadTLSConfig() (*tls.Config, bool, error) {
-	certPEM, err := certMaterial("NEXQLOUD_VAULT_TLS_CERT", "NEXQLOUD_VAULT_TLS_CERT_B64")
-	if err != nil {
-		return nil, false, err
-	}
-	keyPEM, err := certMaterial("NEXQLOUD_VAULT_TLS_KEY", "NEXQLOUD_VAULT_TLS_KEY_B64")
+func loadTLSConfig(v *vault.Vault) (*tls.Config, bool, error) {
+	certPEM, keyPEM, err := v.TLSKeyPair()
 	if err != nil {
 		return nil, false, err
 	}
@@ -233,6 +231,50 @@ func certMaterial(pathEnv, b64Env string) ([]byte, error) {
 		return os.ReadFile(path)
 	}
 	return nil, nil
+}
+
+// GET returns the wrapped gate secrets + public certs/CSR; POST imports them
+// (control plane stores and re-pushes them so a restarted vault keeps the CA).
+func (s *server) handleChipSecrets(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	switch r.Method {
+	case http.MethodGet:
+		_ = json.NewEncoder(w).Encode(s.vault.ChipSecrets())
+	case http.MethodPost:
+		var sec vault.ChipSecrets
+		if err := json.NewDecoder(r.Body).Decode(&sec); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		if err := s.vault.ImportChipSecrets(sec); err != nil {
+			log.Printf("import chip secrets: %v", err)
+			http.Error(w, "could not import chip secrets", http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// POST /v1/tls/cert {cert_pem} attaches a signed TLS cert to the chip-held key.
+func (s *server) handleTLSCert(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		CertPEM string `json:"cert_pem"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if err := s.vault.SetTLSCert(req.CertPEM); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {

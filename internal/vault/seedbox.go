@@ -18,6 +18,8 @@ import (
 
 func seedStoreKey(accountID string) string { return "seed:" + accountID }
 
+func contextBg() context.Context { return context.Background() }
+
 // deriveSeedWrapKey derives the 32-byte key that wraps account seeds and the
 // vault's own gate secrets under the chip secret + measurement binding.
 func deriveSeedWrapKey(chip, attestBind []byte) ([]byte, error) {
