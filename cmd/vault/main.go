@@ -191,33 +191,27 @@ func mergeMux(public, control *http.ServeMux) *http.ServeMux {
 // file paths (<VAR>) or base64 (<VAR>_B64) — the base64 form is what a Kata SNP
 // guest uses, since shared_fs=none cannot mount host files.
 func loadTLSConfig(v *vault.Vault) (*tls.Config, bool, error) {
-	certPEM, keyPEM, err := v.TLSKeyPair()
-	if err != nil {
-		return nil, false, err
-	}
-	if len(certPEM) == 0 {
-		// No signed cert attached yet (first boot or fresh store): serve plain
-		// HTTP until POST /v1/tls/cert attaches one; TLS is the production mode.
-		return nil, false, nil
-	}
 	caPEM, err := certMaterial("NEXQLOUD_VAULT_CLIENT_CA", "NEXQLOUD_VAULT_CLIENT_CA_B64")
 	if err != nil {
 		return nil, false, err
 	}
-
-	if len(certPEM) == 0 && len(keyPEM) == 0 {
-		return nil, false, nil
-	}
-	if len(certPEM) == 0 || len(keyPEM) == 0 {
-		return nil, false, fmt.Errorf("both the vault TLS cert and key are required")
-	}
-	cert, err := tls.X509KeyPair(certPEM, keyPEM)
-	if err != nil {
-		return nil, false, err
-	}
-	cfg := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	// The TLS key lives in the chip and the signed cert is attached after boot
+	// (via /v1/tls/cert or the control plane restoring chip secrets), so the
+	// certificate is resolved per handshake.
+	cfg.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		certPEM, keyPEM, err := v.TLSKeyPair()
+		if err != nil {
+			return nil, fmt.Errorf("tls key from chip store: %w", err)
+		}
+		if len(certPEM) == 0 || len(keyPEM) == 0 {
+			return nil, fmt.Errorf("no signed TLS certificate attached yet")
+		}
+		cert, err := tls.X509KeyPair(certPEM, keyPEM)
+		if err != nil {
+			return nil, fmt.Errorf("tls cert/key: %w", err)
+		}
+		return &cert, nil
 	}
 	mtls := false
 	if len(caPEM) > 0 {
