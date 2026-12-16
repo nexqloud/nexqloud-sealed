@@ -194,6 +194,11 @@ func loadTLSConfig(v *vault.Vault) (*tls.Config, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
+	if len(certPEM) == 0 {
+		// No signed cert attached yet (first boot or fresh store): serve plain
+		// HTTP until POST /v1/tls/cert attaches one; TLS is the production mode.
+		return nil, false, nil
+	}
 	caPEM, err := certMaterial("NEXQLOUD_VAULT_CLIENT_CA", "NEXQLOUD_VAULT_CLIENT_CA_B64")
 	if err != nil {
 		return nil, false, err
