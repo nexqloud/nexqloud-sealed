@@ -60,6 +60,7 @@ func main() {
 	controlMux.HandleFunc("/v1/chipsecrets", srv.requireReady(requireControlToken(srv.handleChipSecrets)))
 	controlMux.HandleFunc("/v1/tls/cert", srv.requireReady(requireControlToken(srv.handleTLSCert)))
 	controlMux.HandleFunc("/v1/passkeys", srv.requireReady(requireControlToken(srv.handlePasskeys)))
+	controlMux.HandleFunc("/v1/passkeys/reset", srv.requireReady(requireControlToken(srv.handlePasskeyReset)))
 	controlMux.HandleFunc("/v1/handoff/challenge", srv.requireReady(requireControlToken(srv.handleHandoffChallenge)))
 	controlMux.HandleFunc("/v1/handoff/claim", srv.requireReady(requireControlToken(srv.handleHandoffClaim)))
 	controlMux.HandleFunc("/v1/handoff/pull", srv.requireReady(requireControlToken(srv.handleHandoffPull)))
@@ -258,6 +259,32 @@ func (s *server) handleChipSecrets(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+// POST /v1/passkeys/reset {account_id} clears an account's passkeys and
+// recovery code. Development recovery only: requires NEXQLOUD_ALLOW_PASSKEY_RESET=1.
+func (s *server) handlePasskeyReset(w http.ResponseWriter, r *http.Request) {
+	if strings.TrimSpace(os.Getenv("NEXQLOUD_ALLOW_PASSKEY_RESET")) != "1" {
+		http.Error(w, "passkey reset is disabled", http.StatusNotFound)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		AccountID string `json:"account_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.AccountID == "" {
+		http.Error(w, "account_id is required", http.StatusBadRequest)
+		return
+	}
+	if err := s.vault.ClearPasskeys(req.AccountID); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	log.Printf("passkey reset: cleared passkeys for %s", req.AccountID)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // POST /v1/passkeys {account_id, passkey, assertion} adds/replaces a passkey

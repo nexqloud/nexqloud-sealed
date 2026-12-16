@@ -216,6 +216,19 @@ func (v *Vault) saveRecoveryHash(accountID, hash string) error {
 	return v.store.Put(contextBg(), recoveryStoreKey(accountID), []byte(base64.StdEncoding.EncodeToString(wrapped)))
 }
 
+// ClearPasskeys removes an account's passkeys and recovery code. It exists only
+// for development recovery when every passkey was lost before recovery codes
+// existed; the HTTP surface requires NEXQLOUD_ALLOW_PASSKEY_RESET=1.
+func (v *Vault) ClearPasskeys(accountID string) error {
+	if err := v.savePasskeys(accountID, nil); err != nil {
+		return err
+	}
+	if err := v.saveRecoveryHash(accountID, ""); err != nil {
+		return err
+	}
+	return nil
+}
+
 // ResetPasskeysWithRecovery replaces the account's passkeys and recovery code
 // when the customer lost every passkey and presents their recovery code hash.
 func (v *Vault) ResetPasskeysWithRecovery(accountID string, passkeys []Passkey, codeHash, newCodeHash string) error {
