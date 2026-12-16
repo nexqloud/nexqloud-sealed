@@ -241,6 +241,12 @@ func (s *secureStore) checkAnchorOnBoot() error {
 	if err != nil {
 		return fmt.Errorf("state anchor boot check: %w", err)
 	}
+	if s.seq == 0 && h.Seq > 0 {
+		// Fresh/empty state (new instance or the receiver of a handoff) may
+		// boot while the anchor still holds the previous instance's head; it
+		// must pull a handoff or start empty before serving anything.
+		return nil
+	}
 	if h.Seq != s.seq || h.Root != s.root {
 		return fmt.Errorf("state anchor mismatch: vault seq %d != anchor seq %d (rollback refused)", s.seq, h.Seq)
 	}
