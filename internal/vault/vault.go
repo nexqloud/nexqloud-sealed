@@ -224,8 +224,12 @@ func (v *Vault) ImportLockedBox(accountID, service, keyID, lockedBox, wrappedSee
 	if err := v.store.Put(context.Background(), boxStoreKey(accountID, service), raw); err != nil {
 		return "", err
 	}
-	if err := v.store.Put(context.Background(), seedStoreKey(accountID), []byte(wrappedSeed)); err != nil {
-		return "", err
+	// Never overwrite a seed this vault already holds (e.g. after handoff); only
+	// plant the carried wrap when the store has none.
+	if _, err := v.store.Get(context.Background(), seedStoreKey(accountID)); err != nil {
+		if err := v.store.Put(context.Background(), seedStoreKey(accountID), []byte(wrappedSeed)); err != nil {
+			return "", err
+		}
 	}
 	if err := v.recordGatedHost(context.Background(), service); err != nil {
 		return "", err
