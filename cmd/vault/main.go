@@ -287,17 +287,34 @@ func (s *server) handleKeys(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		AccountID  string `json:"account_id"`
-		Service    string `json:"service"`
-		Ciphertext string `json:"ciphertext"`
-		KeyID      string `json:"key_id"`
+		AccountID   string `json:"account_id"`
+		Service     string `json:"service"`
+		Ciphertext  string `json:"ciphertext"`
+		KeyID       string `json:"key_id"`
+		LockedBox   string `json:"locked_box"`
+		WrappedSeed string `json:"wrapped_seed"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
-	if req.AccountID == "" || req.Service == "" || req.Ciphertext == "" {
-		http.Error(w, "account_id, service and ciphertext are required", http.StatusBadRequest)
+	if req.AccountID == "" || req.Service == "" {
+		http.Error(w, "account_id and service are required", http.StatusBadRequest)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if req.LockedBox != "" || req.WrappedSeed != "" {
+		keyID, err := s.vault.ImportLockedBox(req.AccountID, req.Service, req.KeyID, req.LockedBox, req.WrappedSeed)
+		if err != nil {
+			log.Printf("import locked box: %v", err)
+			http.Error(w, "could not import locked box", http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"key_id": keyID})
+		return
+	}
+	if req.Ciphertext == "" {
+		http.Error(w, "ciphertext, or locked_box + wrapped_seed, is required", http.StatusBadRequest)
 		return
 	}
 	envelope, err := base64.StdEncoding.DecodeString(req.Ciphertext)
@@ -305,14 +322,17 @@ func (s *server) handleKeys(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "ciphertext must be base64", http.StatusBadRequest)
 		return
 	}
-	keyID, err := s.vault.SealKeyWithID(req.AccountID, req.Service, envelope, req.KeyID)
+	keyID, lockedBox, wrappedSeed, err := s.vault.SealKeyLocked(req.AccountID, req.Service, envelope, req.KeyID)
 	if err != nil {
 		log.Printf("seal key: %v", err)
 		http.Error(w, "could not seal key", http.StatusBadRequest)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]string{"key_id": keyID})
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"key_id":       keyID,
+		"locked_box":   lockedBox,
+		"wrapped_seed": wrappedSeed,
+	})
 }
 
 // handleGate is the door: the agent's entry point. The stand-in key and target

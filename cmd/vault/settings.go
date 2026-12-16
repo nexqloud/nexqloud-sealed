@@ -29,7 +29,6 @@ var allowedHostSettings = map[string]bool{
 	"NEXQLOUD_CONTROL_TOKEN":       true,
 	"NEXQLOUD_CP_INGEST_URL":       true,
 	"NEXQLOUD_CP_INGEST_TOKEN":     true,
-	"NEXQLOUD_OPERATOR_SEED":       true,
 	"NEXQLOUD_NET_IP":              true,
 	"NEXQLOUD_NET_IFACE":           true,
 	"NEXQLOUD_NET_GW":              true,

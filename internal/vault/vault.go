@@ -17,7 +17,6 @@ import (
 	"sync"
 	"time"
 
-	"nexqloud-sealed/internal/derive/kdf"
 	"nexqloud-sealed/internal/derive/material"
 	"nexqloud-sealed/internal/derive/state"
 	"nexqloud-sealed/internal/devmode"
@@ -44,13 +43,10 @@ type SwapResult struct {
 // allowed call, decrypts the real key inside the TEE, injects it, forwards over
 // TLS, and signs a receipt. It never sees a plaintext key over HTTP.
 type Vault struct {
-	signPriv ed25519.PrivateKey
-	signPub  ed25519.PublicKey
-	sealPriv *ecdh.PrivateKey
-
-	seed           []byte
-	chip           []byte
-	attestBind     []byte
+	signPriv     ed25519.PrivateKey
+	signPub      ed25519.PublicKey
+	sealPriv     *ecdh.PrivateKey
+	chipWrapKey  []byte
 	measurementHex string
 
 	httpClient *http.Client
@@ -78,10 +74,6 @@ func New() (*Vault, error) {
 		return nil, fmt.Errorf("warm certificate cache: %w", err)
 	}
 
-	seed, err := material.Seed()
-	if err != nil {
-		return nil, err
-	}
 	chip, err := material.Chip()
 	if err != nil {
 		return nil, err
@@ -99,8 +91,14 @@ func New() (*Vault, error) {
 		measurement = att.Report.Measurement
 	}
 	attestBind := material.AttestBindFromMeasurement(measurement)
+	chipWrapKey, err := deriveSeedWrapKey(chip, attestBind)
+	if err != nil {
+		return nil, err
+	}
 
-	sealPriv, err := DeriveSealKey(seed, chip, attestBind)
+	// seal_pubkey only receives new envelopes: no stored box depends on it, so
+	// a fresh key per process/release is safe.
+	sealPriv, err := NewSealKey()
 	if err != nil {
 		return nil, err
 	}
@@ -119,9 +117,7 @@ func New() (*Vault, error) {
 		signPriv:       signPriv,
 		signPub:        signPub,
 		sealPriv:       sealPriv,
-		seed:           seed,
-		chip:           chip,
-		attestBind:     attestBind,
+		chipWrapKey:    chipWrapKey,
 		measurementHex: measurementHex,
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
@@ -151,19 +147,6 @@ func (v *Vault) Measurement() string {
 	return v.measurementHex
 }
 
-// dek derives the per-account seal key (the four-part key). Deferred in the POC:
-// the gate stores the browser's envelope as-is and unwraps it directly. The
-// four-part key returns for the multi-tenant re-seal, where a single enclave
-// serves every account and must not open another account's box.
-func (v *Vault) dek(accountID string) ([]byte, error) {
-	claim := claimHash(accountID)
-	return kdf.DeriveDEK(v.seed, v.chip, claim, v.attestBind, accountID, material.KeyVersion)
-}
-
-func claimHash(accountID string) []byte {
-	sum := sha256.Sum256([]byte("sealed-vault-claim/1|" + accountID))
-	return sum[:]
-}
 
 // SealKey stores the customer's envelope as-is, keyed by account and service.
 // The envelope is already ciphertext sealed to this vault's public key; only the
@@ -175,33 +158,91 @@ func (v *Vault) SealKey(accountID, service string, envelope []byte) (string, err
 // SealKeyWithID stores the sealed envelope under an explicit key id when given
 // (so the control plane's re-provisioning is idempotent), else a new one.
 func (v *Vault) SealKeyWithID(accountID, service string, envelope []byte, keyID string) (string, error) {
+	keyID, _, _, err := v.SealKeyLocked(accountID, service, envelope, keyID)
+	return keyID, err
+}
+
+// SealKeyLocked accepts a browser envelope once, re-locks its payload under the
+// account's chip-wrapped seed, and returns the locked box plus the wrapped seed
+// so the control plane can store them and re-push them after a vault restart.
+func (v *Vault) SealKeyLocked(accountID, service string, envelope []byte, keyID string) (string, string, string, error) {
 	payload, err := UnwrapKeyPayload(v.sealPriv, envelope)
 	if err != nil {
-		return "", err
+		return "", "", "", err
 	}
 	if payload.AccountID != accountID {
-		return "", fmt.Errorf("vault: envelope account does not match")
+		return "", "", "", fmt.Errorf("vault: envelope account does not match")
 	}
 	if !hostAllowed(payload.Hosts, service) {
-		return "", fmt.Errorf("vault: service %q is not in the envelope's hosts", service)
+		return "", "", "", fmt.Errorf("vault: service %q is not in the envelope's hosts", service)
 	}
 	if keyID == "" {
 		keyID, err = newID("key_")
 		if err != nil {
-			return "", err
+			return "", "", "", err
 		}
 	}
-	rec, err := json.Marshal(boxRecord{KeyID: keyID, Ciphertext: base64.StdEncoding.EncodeToString(envelope)})
+	if existing, err := v.GetBox(accountID, service); err == nil && existing.KeyID == keyID && existing.Locked {
+		return keyID, existing.LockedBox, existing.WrappedSeed, nil
+	}
+	seed, wrappedSeed, err := v.loadOrCreateSeed(accountID)
+	if err != nil {
+		return "", "", "", err
+	}
+	defer state.Zeroize(seed)
+	boxKey := deriveBoxKey(seed, accountID, service)
+	plaintext, err := json.Marshal(payload)
+	if err != nil {
+		return "", "", "", err
+	}
+	locked := base64.StdEncoding.EncodeToString(state.Seal(boxKey, plaintext))
+	rec := boxRecord{KeyID: keyID, Locked: true, LockedBox: locked, WrappedSeed: base64.StdEncoding.EncodeToString(wrappedSeed)}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return "", "", "", err
+	}
+	if err := v.store.Put(context.Background(), boxStoreKey(accountID, service), raw); err != nil {
+		return "", "", "", err
+	}
+	if err := v.recordGatedHost(context.Background(), service); err != nil {
+		return "", "", "", err
+	}
+	return keyID, locked, rec.WrappedSeed, nil
+}
+
+// ImportLockedBox restores a box the control plane stored (no envelope needed).
+func (v *Vault) ImportLockedBox(accountID, service, keyID, lockedBox, wrappedSeed string) (string, error) {
+	if accountID == "" || service == "" || keyID == "" || lockedBox == "" || wrappedSeed == "" {
+		return "", fmt.Errorf("vault: locked box import needs account, service, key_id, locked_box and wrapped_seed")
+	}
+	rec := boxRecord{KeyID: keyID, Locked: true, LockedBox: lockedBox, WrappedSeed: wrappedSeed}
+	raw, err := json.Marshal(rec)
 	if err != nil {
 		return "", err
 	}
-	if err := v.store.Put(context.Background(), boxStoreKey(accountID, service), rec); err != nil {
+	if err := v.store.Put(context.Background(), boxStoreKey(accountID, service), raw); err != nil {
+		return "", err
+	}
+	if err := v.store.Put(context.Background(), seedStoreKey(accountID), []byte(wrappedSeed)); err != nil {
 		return "", err
 	}
 	if err := v.recordGatedHost(context.Background(), service); err != nil {
 		return "", err
 	}
 	return keyID, nil
+}
+
+// GetBox returns the stored box record for an account/service pair.
+func (v *Vault) GetBox(accountID, service string) (boxRecord, error) {
+	raw, err := v.store.Get(context.Background(), boxStoreKey(accountID, service))
+	if err != nil {
+		return boxRecord{}, err
+	}
+	var rec boxRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return boxRecord{}, err
+	}
+	return rec, nil
 }
 
 // Swap decrypts the key for one allowed call, injects it as a bearer token,
@@ -221,15 +262,44 @@ func (v *Vault) Swap(ctx context.Context, accountID, service, method, targetHost
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		return SwapResult{}, fmt.Errorf("vault: corrupt key box: %w", err)
 	}
-	envelope, err := base64.StdEncoding.DecodeString(rec.Ciphertext)
-	if err != nil {
-		return SwapResult{}, fmt.Errorf("vault: corrupt key box: %w", err)
-	}
 	box := Box{KeyID: rec.KeyID, AccountID: accountID, Service: service}
 
-	payload, err := UnwrapKeyPayload(v.sealPriv, envelope)
-	if err != nil {
-		return SwapResult{}, fmt.Errorf("open customer envelope: %w", err)
+	var payload SealedKeyPayload
+	if rec.Locked {
+		wrappedRaw, err := v.store.Get(ctx, seedStoreKey(accountID))
+		if err != nil {
+			return SwapResult{}, fmt.Errorf("vault: no wrapped seed for account")
+		}
+		if rec.WrappedSeed != "" && base64.StdEncoding.EncodeToString(wrappedRaw) != rec.WrappedSeed {
+			if b, derr := base64.StdEncoding.DecodeString(rec.WrappedSeed); derr == nil {
+				wrappedRaw = b
+			}
+		}
+		seed, err := state.Open(v.chipWrapKey, wrappedRaw)
+		if err != nil {
+			return SwapResult{}, fmt.Errorf("vault: open account seed: %w", err)
+		}
+		defer state.Zeroize(seed)
+		locked, err := base64.StdEncoding.DecodeString(rec.LockedBox)
+		if err != nil {
+			return SwapResult{}, fmt.Errorf("vault: corrupt locked box: %w", err)
+		}
+		plaintext, err := state.Open(deriveBoxKey(seed, accountID, service), locked)
+		if err != nil {
+			return SwapResult{}, fmt.Errorf("vault: open locked box: %w", err)
+		}
+		if err := json.Unmarshal(plaintext, &payload); err != nil {
+			return SwapResult{}, fmt.Errorf("vault: corrupt locked box payload: %w", err)
+		}
+	} else {
+		envelope, err := base64.StdEncoding.DecodeString(rec.Ciphertext)
+		if err != nil {
+			return SwapResult{}, fmt.Errorf("vault: corrupt key box: %w", err)
+		}
+		payload, err = UnwrapKeyPayload(v.sealPriv, envelope)
+		if err != nil {
+			return SwapResult{}, fmt.Errorf("open customer envelope: %w", err)
+		}
 	}
 	if payload.AccountID != accountID {
 		return SwapResult{}, fmt.Errorf("vault: envelope is bound to another account")
@@ -326,8 +396,11 @@ func (v *Vault) Attestation(nonce []byte) (map[string]any, error) {
 // (receipt metadata) and the ciphertext. The ciphertext is the account-keyed
 // sealed blob, never the plaintext key.
 type boxRecord struct {
-	KeyID      string `json:"key_id"`
-	Ciphertext string `json:"ciphertext"`
+	KeyID       string `json:"key_id"`
+	Ciphertext  string `json:"ciphertext,omitempty"` // legacy v2 envelope at rest
+	Locked      bool   `json:"locked,omitempty"`
+	LockedBox   string `json:"locked_box,omitempty"`
+	WrappedSeed string `json:"wrapped_seed,omitempty"`
 }
 
 func boxStoreKey(accountID, service string) string {
