@@ -269,3 +269,65 @@ func (v *Vault) TLSKeyPair() (certPEM, keyPEM []byte, err error) {
 	}
 	return certPEM, keyPEM, nil
 }
+
+// rawGateSecrets returns the unwrapped CA and TLS private keys for handoff, plus
+// the public certs/CSR.
+func (v *Vault) rawGateSecrets() (map[string][]byte, ChipSecrets, error) {
+	wrapKey, err := deriveGateSecretWrapKey(v.chipWrapKey)
+	if err != nil {
+		return nil, ChipSecrets{}, err
+	}
+	out := map[string][]byte{}
+	open := func(storeKey string) ([]byte, error) {
+		raw, err := v.store.Get(contextBg(), storeKey)
+		if err != nil {
+			return nil, nil // absent is fine
+		}
+		wrapped, err := base64.StdEncoding.DecodeString(string(raw))
+		if err != nil {
+			return nil, err
+		}
+		return state.Open(wrapKey, wrapped)
+	}
+	if caKey, err := open(gateSecretCAKey); err != nil {
+		return nil, ChipSecrets{}, err
+	} else if len(caKey) > 0 {
+		out["gateca"] = caKey
+	}
+	if tlsKey, err := open(gateSecretTLSKey); err != nil {
+		return nil, ChipSecrets{}, err
+	} else if len(tlsKey) > 0 {
+		out["tls"] = tlsKey
+	}
+	return out, v.ChipSecrets(), nil
+}
+
+// importRawGateSecrets stores raw CA/TLS keys handed off from an old vault,
+// wrapped under this vault's chip key.
+func (v *Vault) importRawGateSecrets(keys map[string][]byte, certs ChipSecrets) error {
+	wrapKey, err := deriveGateSecretWrapKey(v.chipWrapKey)
+	if err != nil {
+		return err
+	}
+	put := func(storeKey string, raw []byte) error {
+		if len(raw) == 0 {
+			return nil
+		}
+		return v.store.Put(contextBg(), storeKey, []byte(base64.StdEncoding.EncodeToString(state.Seal(wrapKey, raw))))
+	}
+	if raw := keys["gateca"]; len(raw) > 0 {
+		if err := put(gateSecretCAKey, raw); err != nil {
+			return err
+		}
+	}
+	if raw := keys["tls"]; len(raw) > 0 {
+		if err := put(gateSecretTLSKey, raw); err != nil {
+			return err
+		}
+	}
+	return v.ImportChipSecrets(ChipSecrets{
+		GateCACertPEM: certs.GateCACertPEM,
+		TLSCertPEM:    certs.TLSCertPEM,
+		TLSCSRPEM:     certs.TLSCSRPEM,
+	})
+}

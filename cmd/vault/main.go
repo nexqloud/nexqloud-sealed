@@ -59,6 +59,9 @@ func main() {
 	controlMux.Handle("/gate", srv.requireReady(requireControlToken(srv.handleGate)))
 	controlMux.HandleFunc("/v1/chipsecrets", srv.requireReady(requireControlToken(srv.handleChipSecrets)))
 	controlMux.HandleFunc("/v1/tls/cert", srv.requireReady(requireControlToken(srv.handleTLSCert)))
+	controlMux.HandleFunc("/v1/handoff/challenge", srv.requireReady(requireControlToken(srv.handleHandoffChallenge)))
+	controlMux.HandleFunc("/v1/handoff/claim", srv.requireReady(requireControlToken(srv.handleHandoffClaim)))
+	controlMux.HandleFunc("/v1/handoff/pull", srv.requireReady(requireControlToken(srv.handleHandoffPull)))
 
 	mainMux := publicMux
 	controlAddr := strings.TrimSpace(os.Getenv("NEXQLOUD_VAULT_CONTROL_ADDR"))
@@ -173,7 +176,7 @@ func requireControlToken(next http.HandlerFunc) http.HandlerFunc {
 func mergeMux(public, control *http.ServeMux) *http.ServeMux {
 	out := http.NewServeMux()
 	out.Handle("/", public)
-	for _, path := range []string{"/v1/keys", "/v1/rules", "/v1/standins", "/v1/agents/blocked", "/v1/approvals", "/v1/approvals/decide", "/v1/chipsecrets", "/v1/tls/cert", "/gate"} {
+	for _, path := range []string{"/v1/keys", "/v1/rules", "/v1/standins", "/v1/agents/blocked", "/v1/approvals", "/v1/approvals/decide", "/v1/chipsecrets", "/v1/tls/cert", "/v1/handoff/challenge", "/v1/handoff/claim", "/v1/handoff/pull", "/gate"} {
 		p := path
 		out.HandleFunc(p, func(w http.ResponseWriter, r *http.Request) {
 			control.ServeHTTP(w, r)
@@ -255,6 +258,69 @@ func (s *server) handleChipSecrets(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+// Handoff endpoints: a new measured vault proves itself to this one and
+// receives the re-wrapped seeds + gate secrets (POST /v1/handoff/pull runs the
+// newcomer side).
+func (s *server) handleHandoffChallenge(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost && r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	nonce, err := s.vault.IssueHandoffChallenge()
+	if err != nil {
+		http.Error(w, "could not issue challenge", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{"nonce": nonce})
+}
+
+func (s *server) handleHandoffClaim(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req vault.HandoffRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	resp, err := s.vault.PrepareHandoff(req)
+	if err != nil {
+		log.Printf("handoff claim refused: %v", err)
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (s *server) handleHandoffPull(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		OldURL          string          `json:"old_url"`
+		ControlToken    string          `json:"control_token"`
+		ReleaseManifest string          `json:"release_manifest"`
+		ReleaseBundle   json.RawMessage `json:"release_bundle"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if req.ControlToken == "" {
+		req.ControlToken = strings.TrimSpace(os.Getenv("NEXQLOUD_CONTROL_TOKEN"))
+	}
+	if err := s.vault.PullHandoff(r.Context(), req.OldURL, req.ControlToken, req.ReleaseManifest, req.ReleaseBundle); err != nil {
+		log.Printf("handoff pull failed: %v", err)
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // POST /v1/tls/cert {cert_pem} attaches a signed TLS cert to the chip-held key.

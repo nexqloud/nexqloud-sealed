@@ -58,7 +58,8 @@ type Vault struct {
 
 	store Store
 
-	approvalMu sync.Mutex
+	approvalMu    sync.Mutex
+	handoffNonces *handoffChallenges
 }
 
 // New builds the vault, deriving its per-account seal material from the four
@@ -267,13 +268,19 @@ func (v *Vault) Swap(ctx context.Context, accountID, service, method, targetHost
 	var payload SealedKeyPayload
 	if rec.Locked {
 		wrappedRaw, err := v.store.Get(ctx, seedStoreKey(accountID))
-		if err != nil {
-			return SwapResult{}, fmt.Errorf("vault: no wrapped seed for account")
-		}
-		if rec.WrappedSeed != "" && base64.StdEncoding.EncodeToString(wrappedRaw) != rec.WrappedSeed {
-			if b, derr := base64.StdEncoding.DecodeString(rec.WrappedSeed); derr == nil {
-				wrappedRaw = b
+		if err == nil && len(wrappedRaw) > 0 {
+			if dec, derr := base64.StdEncoding.DecodeString(string(wrappedRaw)); derr == nil {
+				wrappedRaw = dec
 			}
+		} else {
+			if rec.WrappedSeed == "" {
+				return SwapResult{}, fmt.Errorf("vault: no wrapped seed for account")
+			}
+			b, derr := base64.StdEncoding.DecodeString(rec.WrappedSeed)
+			if derr != nil {
+				return SwapResult{}, fmt.Errorf("vault: corrupt wrapped seed")
+			}
+			wrappedRaw = b
 		}
 		seed, err := state.Open(v.chipWrapKey, wrappedRaw)
 		if err != nil {
