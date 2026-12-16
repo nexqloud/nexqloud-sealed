@@ -35,8 +35,9 @@ type HandoffRequest struct {
 // HandoffResponse carries the re-wrapped material encrypted to the newcomer's
 // seal_pubkey (only that chip instance can open it), plus the public certs.
 type HandoffResponse struct {
-	Seeds         map[string]string `json:"seeds"`
-	GateSecrets   map[string]string `json:"gate_secrets"`
+	Seeds         map[string]string    `json:"seeds"`
+	Passkeys      map[string][]Passkey `json:"passkeys,omitempty"`
+	GateSecrets   map[string]string    `json:"gate_secrets"`
 	GateCACertPEM string            `json:"gate_ca_cert_pem"`
 	TLSCertPEM    string            `json:"tls_cert_pem"`
 	TLSCSRPEM     string            `json:"tls_csr_pem"`
@@ -159,6 +160,7 @@ func (v *Vault) PrepareHandoff(req HandoffRequest) (HandoffResponse, error) {
 	}
 	resp := HandoffResponse{
 		Seeds:       map[string]string{},
+		Passkeys:    map[string][]Passkey{},
 		GateSecrets: map[string]string{},
 	}
 	for account, seed := range seeds {
@@ -167,6 +169,9 @@ func (v *Vault) PrepareHandoff(req HandoffRequest) (HandoffResponse, error) {
 			return HandoffResponse{}, err
 		}
 		resp.Seeds[account] = base64.StdEncoding.EncodeToString(env)
+		if pks, err := v.loadPasskeys(account); err == nil && len(pks) > 0 {
+			resp.Passkeys[account] = pks
+		}
 	}
 	gateKeys, certs, err := v.rawGateSecrets()
 	if err != nil {
@@ -275,6 +280,14 @@ func (v *Vault) PullHandoff(ctx context.Context, oldURL, controlToken, manifest 
 		}
 		if err := v.storeRawSeed(account, seed); err != nil {
 			return err
+		}
+	}
+	for account, pks := range resp.Passkeys {
+		if len(pks) == 0 {
+			continue
+		}
+		if err := v.savePasskeys(account, pks); err != nil {
+			return fmt.Errorf("handoff: save passkeys %s: %w", account, err)
 		}
 	}
 	gateKeys := map[string][]byte{}

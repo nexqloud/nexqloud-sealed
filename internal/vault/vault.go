@@ -245,6 +245,11 @@ func (v *Vault) SealKeyLocked(accountID, service string, envelope []byte, keyID 
 	return keyID, locked, rec.WrappedSeed, nil
 }
 
+func mustJSON(v any) []byte {
+	b, _ := json.Marshal(v)
+	return b
+}
+
 func keyOwnerKey(keyID string) string { return "keyowner:" + keyID }
 
 // KeyOwner returns the account a gate key id belongs to.
@@ -582,6 +587,15 @@ func (v *Vault) SetSignedRule(ctx context.Context, accountID, ruleID, rule strin
 		return errors.New("vault: account has no passkey to sign a rule change")
 	}
 	curVer, curRule := v.RuleVersion(ruleID)
+	if curVer == 0 && curRule == "" && assertion.CredentialID == "" {
+		// First rule for a brand-new rule id (a new secret being created):
+		// nothing exists yet to protect, so the initial rule set is accepted
+		// unsigned. Every later change still needs a passkey.
+		if err := v.store.Put(ctx, rulesStoreKey(ruleID), []byte(rule)); err != nil {
+			return err
+		}
+		return v.store.Put(ctx, "rulever:"+ruleID, mustJSON(ruleVersionRecord{Version: 0, Rule: rule}))
+	}
 	if version == curVer && rule == curRule {
 		// Same signed rule re-pushed (reconcile after restart): make sure the
 		// stored rule body matches even if a restrictive pause rule replaced it.
