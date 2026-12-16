@@ -291,6 +291,30 @@ func (s *server) handlePasskeyReset(w http.ResponseWriter, r *http.Request) {
 // (needs an assertion from an existing passkey; the first ones come sealed in
 // the first envelope).
 func (s *server) handlePasskeys(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		accountID := strings.TrimSpace(r.URL.Query().Get("account_id"))
+		if accountID == "" {
+			http.Error(w, "account_id is required", http.StatusBadRequest)
+			return
+		}
+		list, err := s.vault.ListPasskeys(accountID)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		type item struct {
+			ID        string `json:"id"`
+			Label     string `json:"label,omitempty"`
+			SignCount uint32 `json:"sign_count"`
+		}
+		out := make([]item, 0, len(list))
+		for _, p := range list {
+			out = append(out, item{ID: p.ID, Label: p.Label, SignCount: p.SignCount})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"passkeys": out})
+		return
+	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return

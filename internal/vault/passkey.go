@@ -216,6 +216,11 @@ func (v *Vault) saveRecoveryHash(accountID, hash string) error {
 	return v.store.Put(contextBg(), recoveryStoreKey(accountID), []byte(base64.StdEncoding.EncodeToString(wrapped)))
 }
 
+// ListPasskeys returns the account's stored passkeys (public metadata only).
+func (v *Vault) ListPasskeys(accountID string) ([]Passkey, error) {
+	return v.loadPasskeys(accountID)
+}
+
 // ClearPasskeys removes an account's passkeys and recovery code. It exists only
 // for development recovery when every passkey was lost before recovery codes
 // existed; the HTTP surface requires NEXQLOUD_ALLOW_PASSKEY_RESET=1.
