@@ -75,7 +75,7 @@ func TestHandoffTransfersSeedsAndGateSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := B.PullHandoff(context.Background(), srv.URL, "tok", "measurement=deadbeef\n", []byte(`{}`)); err != nil {
+	if err := B.PullHandoff(context.Background(), srv.URL, "tok", "measurement=deadbeef\nrelease=1\n", []byte(`{}`)); err != nil {
 		t.Fatalf("pull handoff: %v", err)
 	}
 
@@ -126,7 +126,7 @@ func TestHandoffRefusedWithoutReleaseProof(t *testing.T) {
 	A, _ := New()
 	nonce, _ := A.IssueHandoffChallenge()
 	if _, err := A.PrepareHandoff(HandoffRequest{
-		Nonce: nonce, Attestation: json.RawMessage(`{"seal_pubkey":"00"}`), ReleaseManifest: "measurement=aa\n", ReleaseBundle: json.RawMessage(`{}`),
+		Nonce: nonce, Attestation: json.RawMessage(`{"seal_pubkey":"00"}`), ReleaseManifest: "measurement=aa\nrelease=1\n", ReleaseBundle: json.RawMessage(`{}`),
 	}); err == nil {
 		t.Fatal("handoff must be refused when the release is not authorised")
 	}

@@ -60,10 +60,11 @@ func main() {
 	controlMux.HandleFunc("/v1/chipsecrets", srv.requireReady(requireControlToken(srv.handleChipSecrets)))
 	controlMux.HandleFunc("/v1/tls/cert", srv.requireReady(requireControlToken(srv.handleTLSCert)))
 	controlMux.HandleFunc("/v1/passkeys", srv.requireReady(requireControlToken(srv.handlePasskeys)))
-	controlMux.HandleFunc("/v1/passkeys/reset", srv.requireReady(requireControlToken(srv.handlePasskeyReset)))
+	registerPasskeyReset(controlMux, srv)
 	controlMux.HandleFunc("/v1/handoff/challenge", srv.requireReady(requireControlToken(srv.handleHandoffChallenge)))
 	controlMux.HandleFunc("/v1/handoff/claim", srv.requireReady(requireControlToken(srv.handleHandoffClaim)))
 	controlMux.HandleFunc("/v1/handoff/pull", srv.requireReady(requireControlToken(srv.handleHandoffPull)))
+	controlMux.HandleFunc("/v1/handoff/unfreeze", srv.requireReady(requireControlToken(srv.handleHandoffUnfreeze)))
 
 	mainMux := publicMux
 	controlAddr := strings.TrimSpace(os.Getenv("NEXQLOUD_VAULT_CONTROL_ADDR"))
@@ -178,7 +179,7 @@ func requireControlToken(next http.HandlerFunc) http.HandlerFunc {
 func mergeMux(public, control *http.ServeMux) *http.ServeMux {
 	out := http.NewServeMux()
 	out.Handle("/", public)
-	for _, path := range []string{"/v1/keys", "/v1/rules", "/v1/standins", "/v1/agents/blocked", "/v1/approvals", "/v1/approvals/decide", "/v1/chipsecrets", "/v1/tls/cert", "/v1/passkeys", "/v1/passkeys/reset", "/v1/handoff/challenge", "/v1/handoff/claim", "/v1/handoff/pull", "/gate"} {
+	for _, path := range []string{"/v1/keys", "/v1/rules", "/v1/standins", "/v1/agents/blocked", "/v1/approvals", "/v1/approvals/decide", "/v1/chipsecrets", "/v1/tls/cert", "/v1/passkeys", "/v1/passkeys/reset", "/v1/handoff/challenge", "/v1/handoff/claim", "/v1/handoff/pull", "/v1/handoff/unfreeze", "/gate"} {
 		p := path
 		out.HandleFunc(p, func(w http.ResponseWriter, r *http.Request) {
 			control.ServeHTTP(w, r)
@@ -259,32 +260,6 @@ func (s *server) handleChipSecrets(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
-}
-
-// POST /v1/passkeys/reset {account_id} clears an account's passkeys and
-// recovery code. Development recovery only: requires NEXQLOUD_ALLOW_PASSKEY_RESET=1.
-func (s *server) handlePasskeyReset(w http.ResponseWriter, r *http.Request) {
-	if strings.TrimSpace(os.Getenv("NEXQLOUD_ALLOW_PASSKEY_RESET")) != "1" {
-		http.Error(w, "passkey reset is disabled", http.StatusNotFound)
-		return
-	}
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	var req struct {
-		AccountID string `json:"account_id"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.AccountID == "" {
-		http.Error(w, "account_id is required", http.StatusBadRequest)
-		return
-	}
-	if err := s.vault.ClearPasskeys(req.AccountID); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	log.Printf("passkey reset: cleared passkeys for %s", req.AccountID)
-	w.WriteHeader(http.StatusNoContent)
 }
 
 // POST /v1/passkeys {account_id, passkey, assertion} adds/replaces a passkey
@@ -387,6 +362,15 @@ func (s *server) handleHandoffClaim(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (s *server) handleHandoffUnfreeze(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.vault.Unfreeze()
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *server) handleHandoffPull(w http.ResponseWriter, r *http.Request) {
@@ -583,9 +567,9 @@ func (s *server) handleRules(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		accountID = owner
-	} else if ruleID != accountID || s.vault.HasPasskeys(accountID) {
+	} else if ruleID != accountID || s.vault.HasPasskeys(accountID) || devmode.CompiledOut() {
 		// A rule id that is not a sealed key's id is only allowed for legacy
-		// account-keyed rule sets on accounts without passkeys.
+		// account-keyed rule sets on non-production builds without passkeys.
 		http.Error(w, "rule id has no sealed key", http.StatusForbidden)
 		return
 	}
@@ -593,6 +577,18 @@ func (s *server) handleRules(w http.ResponseWriter, r *http.Request) {
 		version, assertion := req.Version, req.Assertion
 		if req.RuleProof != nil {
 			version, assertion = req.RuleProof.Version, req.RuleProof.Assertion
+		}
+		if assertion.CredentialID == "" && version == 0 && vault.RulesAreRestrictive([]byte(req.Rule)) {
+			// Pause: an unsigned restrictive rule (deny-all) is allowed so an
+			// operator can always stop calls without a passkey. It does not
+			// advance the signed rule version, so resuming still needs one.
+			if err := s.vault.SetPausedRule(r.Context(), ruleID, []byte(req.Rule)); err != nil {
+				log.Printf("pause rule refused: %v", err)
+				http.Error(w, err.Error(), http.StatusForbidden)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
 		}
 		if err := s.vault.SetSignedRule(r.Context(), accountID, ruleID, req.Rule, version, assertion); err != nil {
 			log.Printf("signed rule refused: %v", err)

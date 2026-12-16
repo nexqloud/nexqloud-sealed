@@ -122,10 +122,40 @@ func (v *Vault) savePasskeys(accountID string, list []Passkey) error {
 	return v.store.Put(contextBg(), passkeyStoreKey(accountID), []byte(base64.StdEncoding.EncodeToString(wrapped)))
 }
 
+func accountMetaKey(accountID string) string { return "passkeymeta:" + accountID }
+
+type accountMeta struct {
+	Required bool `json:"required"`
+}
+
+func (v *Vault) savePasskeyMeta(accountID string, required bool) error {
+	b, _ := json.Marshal(accountMeta{Required: required})
+	return v.store.Put(contextBg(), accountMetaKey(accountID), b)
+}
+
 // HasPasskeys reports whether the account has passkey enforcement enabled.
+// A missing or damaged marker/passkey record fails closed: if the state ever
+// recorded passkeys for this account, enforcement stays on.
 func (v *Vault) HasPasskeys(accountID string) bool {
-	list, err := v.loadPasskeys(accountID)
-	return err == nil && len(list) > 0
+	raw, err := v.store.Get(contextBg(), accountMetaKey(accountID))
+	if err == nil {
+		var m accountMeta
+		if json.Unmarshal(raw, &m) == nil {
+			return m.Required
+		}
+		return true // unreadable marker: fail closed
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return true // damaged or deleted-under-manifest marker: fail closed
+	}
+	if secured, ok := v.store.(*secureStore); ok && secured.HasRecord(accountMetaKey(accountID)) {
+		return true
+	}
+	list, lerr := v.loadPasskeys(accountID)
+	if lerr != nil {
+		return !errors.Is(lerr, ErrNotFound) && lerr.Error() != ""
+	}
+	return len(list) > 0
 }
 
 func validPasskeys(passkeys []Passkey) error {
@@ -162,6 +192,9 @@ func (v *Vault) pinPasskeysFromEnvelope(accountID string, passkeys []Passkey, re
 		if recoveryHash != "" {
 			return errors.New("vault: a recovery code requires a passkey at setup")
 		}
+		if v.strictEnvelope && !v.HasPasskeys(accountID) {
+			return errors.New("vault: production requires the first key to set up a passkey")
+		}
 		return nil
 	}
 	existing, err := v.loadPasskeys(accountID)
@@ -178,6 +211,9 @@ func (v *Vault) pinPasskeysFromEnvelope(accountID string, passkeys []Passkey, re
 		return errors.New("vault: a recovery code hash is required at setup")
 	}
 	if err := v.savePasskeys(accountID, passkeys); err != nil {
+		return err
+	}
+	if err := v.savePasskeyMeta(accountID, true); err != nil {
 		return err
 	}
 	return v.saveRecoveryHash(accountID, recoveryHash)
@@ -228,6 +264,9 @@ func (v *Vault) ClearPasskeys(accountID string) error {
 	if err := v.savePasskeys(accountID, nil); err != nil {
 		return err
 	}
+	if err := v.savePasskeyMeta(accountID, false); err != nil {
+		return err
+	}
 	if err := v.saveRecoveryHash(accountID, ""); err != nil {
 		return err
 	}
@@ -251,6 +290,9 @@ func (v *Vault) ResetPasskeysWithRecovery(accountID string, passkeys []Passkey, 
 		return errors.New("vault: recovery code does not match")
 	}
 	if err := v.savePasskeys(accountID, passkeys); err != nil {
+		return err
+	}
+	if err := v.savePasskeyMeta(accountID, true); err != nil {
 		return err
 	}
 	return v.saveRecoveryHash(accountID, newCodeHash)
@@ -350,6 +392,17 @@ func approvalChallenge(accountID, approvalID, decision string) ([]byte, error) {
 		ApprovalID string `json:"approval_id"`
 		Decision   string `json:"decision"`
 	}{"approval", accountID, approvalID, decision})
+}
+
+func newKeyChallenge(accountID, keyID, service string, hosts []string, rules string) ([]byte, error) {
+	return canonicalChallenge(struct {
+		Action    string   `json:"action"`
+		AccountID string   `json:"account_id"`
+		KeyID     string   `json:"key_id"`
+		Service   string   `json:"service"`
+		Hosts     []string `json:"hosts"`
+		Rules     string   `json:"rules"`
+	}{"new_key", accountID, keyID, service, hosts, rules})
 }
 
 func agentBlockedChallenge(accountID, agentID string, blocked bool) ([]byte, error) {
@@ -497,8 +550,18 @@ func (v *Vault) verifyAssertion(accountID string, expectedChallenge []byte, a As
 	default:
 		return errors.New("vault: unsupported passkey key type")
 	}
+	// Replay guard: a signed assertion can never be accepted twice, even when
+	// the authenticator reports sign count 0 (synced/software passkeys).
+	assertionHash := sha256.Sum256([]byte(a.CredentialID + "\x00" + a.Signature + "\x00" + a.ClientDataJSON))
+	usedKey := "usedassert:" + accountID + ":" + hex.EncodeToString(assertionHash[:])
+	if _, uerr := v.store.Get(contextBg(), usedKey); uerr == nil {
+		return errors.New("vault: passkey assertion already used")
+	}
 	list[idx].SignCount = signCount
-	return v.savePasskeys(accountID, list)
+	if err := v.savePasskeys(accountID, list); err != nil {
+		return err
+	}
+	return v.store.Put(contextBg(), usedKey, []byte("1"))
 }
 
 func hmacEqual(a, b []byte) bool {

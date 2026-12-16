@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -44,6 +45,15 @@ type SwapResult struct {
 // Vault is the gate's enclave half. It holds the customer-sealed keys and, on an
 // allowed call, decrypts the real key inside the TEE, injects it, forwards over
 // TLS, and signs a receipt. It never sees a plaintext key over HTTP.
+// buildReleaseText is set at build time (-ldflags -X ...). Handoff refuses
+// lower release numbers; the same release is allowed only with the same measurement.
+var buildReleaseText = "0"
+
+func currentBuildRelease() uint64 {
+	n, _ := strconv.ParseUint(strings.TrimSpace(buildReleaseText), 10, 64)
+	return n
+}
+
 type Vault struct {
 	signPriv     ed25519.PrivateKey
 	signPub      ed25519.PublicKey
@@ -59,6 +69,7 @@ type Vault struct {
 	ingestClient *http.Client
 
 	store Store
+	strictEnvelope bool
 
 	approvalMu    sync.Mutex
 	handoffNonces *handoffChallenges
@@ -123,10 +134,15 @@ func New() (*Vault, error) {
 		return nil, err
 	}
 
-	store, err := openStore()
+	rawStore, err := openStore()
 	if err != nil {
 		return nil, err
 	}
+	secured, err := newSecureStore(rawStore, chipWrapKey, signPriv)
+	if err != nil {
+		return nil, err
+	}
+	store := Store(secured)
 
 	measurementHex := "dev"
 	if len(measurement) > 0 {
@@ -158,6 +174,7 @@ func New() (*Vault, error) {
 		},
 		ingestClient:   &http.Client{Timeout: 8 * time.Second},
 		store:          store,
+		strictEnvelope: devmode.CompiledOut(),
 	}, nil
 }
 
@@ -174,6 +191,32 @@ func (v *Vault) SigningPublicKey() string {
 
 func (v *Vault) Measurement() string {
 	return v.measurementHex
+}
+
+// SetBuildReleaseForTest overrides the embedded release number in tests.
+func SetBuildReleaseForTest(n uint64) (prev uint64) {
+	prev = currentBuildRelease()
+	buildReleaseText = strconv.FormatUint(n, 10)
+	return prev
+}
+
+func (v *Vault) Freeze() {
+	if s, ok := v.store.(*secureStore); ok {
+		s.Freeze()
+	}
+}
+
+func (v *Vault) Unfreeze() {
+	if s, ok := v.store.(*secureStore); ok {
+		s.Unfreeze()
+	}
+}
+
+func (v *Vault) Frozen() bool {
+	if s, ok := v.store.(*secureStore); ok {
+		return s.Frozen()
+	}
+	return false
 }
 
 
@@ -205,12 +248,26 @@ func (v *Vault) SealKeyLocked(accountID, service string, envelope []byte, keyID 
 	if !hostAllowed(payload.Hosts, service) {
 		return "", "", "", fmt.Errorf("vault: service %q is not in the envelope's hosts", service)
 	}
+	if keyID == "" && payload.KeyID != "" {
+		keyID = payload.KeyID
+	}
 	if keyID == "" {
 		keyID, err = newID("key_")
 		if err != nil {
 			return "", "", "", err
 		}
 	}
+	if !strings.HasPrefix(keyID, "key_") || len(keyID) < 8 {
+		return "", "", "", fmt.Errorf("vault: invalid key id")
+	}
+	if payload.KeyID != "" && payload.KeyID != keyID {
+		return "", "", "", fmt.Errorf("vault: envelope key id does not match")
+	}
+	if payload.Service != "" && !strings.EqualFold(payload.Service, service) {
+		return "", "", "", fmt.Errorf("vault: envelope service does not match")
+	}
+	payload.KeyID = keyID
+	payload.Service = service
 	if existing, err := v.GetBox(accountID, service); err == nil && existing.KeyID == keyID && existing.Locked {
 		return keyID, existing.LockedBox, existing.WrappedSeed, nil
 	}
@@ -223,6 +280,28 @@ func (v *Vault) SealKeyLocked(accountID, service string, envelope []byte, keyID 
 	plaintext, err := json.Marshal(payload)
 	if err != nil {
 		return "", "", "", err
+	}
+	if v.strictEnvelope {
+		if v.HasPasskeys(accountID) {
+			if payload.KeyApproval == nil || payload.KeyID == "" {
+				return "", "", "", errors.New("vault: a new key on an account with passkeys needs a passkey approval")
+			}
+			ch, cerr := newKeyChallenge(accountID, payload.KeyID, service, payload.Hosts, payload.Rules)
+			if cerr != nil {
+				return "", "", "", cerr
+			}
+			if aerr := v.verifyAssertion(accountID, ch, *payload.KeyApproval); aerr != nil {
+				return "", "", "", fmt.Errorf("vault: new key approval: %w", aerr)
+			}
+		}
+		if strings.TrimSpace(payload.Rules) == "" {
+			return "", "", "", errors.New("vault: the first rules must be sealed in the envelope")
+		}
+	}
+	if strings.TrimSpace(payload.Rules) != "" {
+		if _, perr := ParseRules([]byte(payload.Rules)); perr != nil {
+			return "", "", "", fmt.Errorf("vault: sealed rules: %w", perr)
+		}
 	}
 	if err := v.pinPasskeysFromEnvelope(accountID, payload.Passkeys, payload.RecoveryHash); err != nil {
 		return "", "", "", err
@@ -241,6 +320,14 @@ func (v *Vault) SealKeyLocked(accountID, service string, envelope []byte, keyID 
 	}
 	if err := v.store.Put(context.Background(), keyOwnerKey(keyID), []byte(accountID)); err != nil {
 		return "", "", "", err
+	}
+	if strings.TrimSpace(payload.Rules) != "" {
+		if err := v.store.Put(context.Background(), rulesStoreKey(keyID), []byte(payload.Rules)); err != nil {
+			return "", "", "", err
+		}
+		if err := v.store.Put(context.Background(), "rulever:"+keyID, mustJSON(ruleVersionRecord{Version: 0, Rule: payload.Rules})); err != nil {
+			return "", "", "", err
+		}
 	}
 	return keyID, locked, rec.WrappedSeed, nil
 }
@@ -266,12 +353,41 @@ func (v *Vault) ImportLockedBox(accountID, service, keyID, lockedBox, wrappedSee
 	if accountID == "" || service == "" || keyID == "" || lockedBox == "" || wrappedSeed == "" {
 		return "", fmt.Errorf("vault: locked box import needs account, service, key_id, locked_box and wrapped_seed")
 	}
+	// The identity inside the encrypted box is the source of truth: never take
+	// the owner or key id from the import request.
+	seedRaw, err := base64.StdEncoding.DecodeString(wrappedSeed)
+	if err != nil {
+		return "", fmt.Errorf("vault: corrupt wrapped seed")
+	}
+	seed, err := state.Open(v.chipWrapKey, seedRaw)
+	if err != nil {
+		return "", fmt.Errorf("vault: wrapped seed does not open under this chip")
+	}
+	defer state.Zeroize(seed)
+	lockedRaw, err := base64.StdEncoding.DecodeString(lockedBox)
+	if err != nil {
+		return "", fmt.Errorf("vault: corrupt locked box")
+	}
+	plain, err := state.Open(deriveBoxKey(seed, accountID, service), lockedRaw)
+	if err != nil {
+		return "", fmt.Errorf("vault: locked box does not open for %s/%s", accountID, service)
+	}
+	var payload SealedKeyPayload
+	if err := json.Unmarshal(plain, &payload); err != nil {
+		return "", fmt.Errorf("vault: locked box payload: %w", err)
+	}
+	if payload.AccountID != accountID || !strings.EqualFold(payload.Service, service) || payload.KeyID != keyID {
+		return "", fmt.Errorf("vault: locked box identity does not match the import request")
+	}
 	rec := boxRecord{KeyID: keyID, Locked: true, LockedBox: lockedBox, WrappedSeed: wrappedSeed}
 	raw, err := json.Marshal(rec)
 	if err != nil {
 		return "", err
 	}
 	if err := v.store.Put(context.Background(), boxStoreKey(accountID, service), raw); err != nil {
+		return "", err
+	}
+	if err := v.store.Put(context.Background(), keyOwnerKey(keyID), []byte(payload.AccountID)); err != nil {
 		return "", err
 	}
 	// Never overwrite a seed this vault already holds (e.g. after handoff); only
@@ -364,6 +480,9 @@ func (v *Vault) Swap(ctx context.Context, accountID, service, method, targetHost
 	}
 	if payload.AccountID != accountID {
 		return SwapResult{}, fmt.Errorf("vault: envelope is bound to another account")
+	}
+	if payload.KeyID != box.KeyID || !strings.EqualFold(payload.Service, service) {
+		return SwapResult{}, fmt.Errorf("vault: box identity does not match its sealed payload")
 	}
 	if !hostAllowed(payload.Hosts, targetHost) {
 		return SwapResult{}, fmt.Errorf("vault: host %q is not in the sealed key's hosts", targetHost)
@@ -539,6 +658,31 @@ func (v *Vault) SetRule(ctx context.Context, accountID string, ruleYAML []byte) 
 	return v.store.Put(ctx, rulesStoreKey(accountID), ruleYAML)
 }
 
+func RulesAreRestrictive(ruleYAML []byte) bool { return rulesAreRestrictive(ruleYAML) }
+
+// SetPausedRule stores an unsigned restrictive rule (pause) without touching
+// the signed rule version.
+func (v *Vault) SetPausedRule(ctx context.Context, ruleID string, rule []byte) error {
+	if !rulesAreRestrictive(rule) {
+		return errors.New("vault: pause rule must be restrictive")
+	}
+	owner, err := v.KeyOwner(ruleID)
+	if err != nil || owner == "" {
+		return errors.New("vault: rule id has no sealed key")
+	}
+	if err := v.store.Put(ctx, rulesStoreKey(ruleID), rule); err != nil {
+		return err
+	}
+	return v.store.Put(ctx, pauseMarkerKey(ruleID), []byte("1"))
+}
+
+func pauseMarkerKey(ruleID string) string { return "pausemarker:" + ruleID }
+
+func (v *Vault) rulePaused(ruleID string) bool {
+	raw, err := v.store.Get(contextBg(), pauseMarkerKey(ruleID))
+	return err == nil && string(raw) == "1"
+}
+
 func rulesAreRestrictive(ruleYAML []byte) bool {
 	rs, err := ParseRules(ruleYAML)
 	if err != nil || len(rs.Rules) == 0 {
@@ -587,16 +731,10 @@ func (v *Vault) SetSignedRule(ctx context.Context, accountID, ruleID, rule strin
 		return errors.New("vault: account has no passkey to sign a rule change")
 	}
 	curVer, curRule := v.RuleVersion(ruleID)
-	if curVer == 0 && curRule == "" && assertion.CredentialID == "" {
-		// First rule for a brand-new rule id (a new secret being created):
-		// nothing exists yet to protect, so the initial rule set is accepted
-		// unsigned. Every later change still needs a passkey.
-		if err := v.store.Put(ctx, rulesStoreKey(ruleID), []byte(rule)); err != nil {
-			return err
-		}
-		return v.store.Put(ctx, "rulever:"+ruleID, mustJSON(ruleVersionRecord{Version: 0, Rule: rule}))
-	}
 	if version == curVer && rule == curRule {
+		if v.rulePaused(ruleID) {
+			return errors.New("vault: resuming a paused secret requires a new passkey-signed rule version")
+		}
 		// Same signed rule re-pushed (reconcile after restart): make sure the
 		// stored rule body matches even if a restrictive pause rule replaced it.
 		return v.store.Put(ctx, rulesStoreKey(ruleID), []byte(rule))
@@ -614,7 +752,15 @@ func (v *Vault) SetSignedRule(ctx context.Context, accountID, ruleID, rule strin
 	if err != nil {
 		return err
 	}
-	return v.store.Put(ctx, "rulever:"+ruleID, b)
+	if err := v.store.Put(ctx, "rulever:"+ruleID, b); err != nil {
+		return err
+	}
+	if v.rulePaused(ruleID) {
+		if err := v.store.Put(ctx, pauseMarkerKey(ruleID), []byte("0")); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // GetRule loads the account's active rule set.

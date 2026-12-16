@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -37,6 +38,7 @@ type HandoffRequest struct {
 type HandoffResponse struct {
 	Seeds         map[string]string    `json:"seeds"`
 	Passkeys      map[string][]Passkey `json:"passkeys,omitempty"`
+	State         map[string]string    `json:"state,omitempty"`
 	GateSecrets   map[string]string    `json:"gate_secrets"`
 	GateCACertPEM string            `json:"gate_ca_cert_pem"`
 	TLSCertPEM    string            `json:"tls_cert_pem"`
@@ -118,6 +120,18 @@ func (v *Vault) PrepareHandoff(req HandoffRequest) (HandoffResponse, error) {
 	if manifestMeas == "" {
 		return HandoffResponse{}, errors.New("handoff: manifest has no measurement")
 	}
+	relStr := manifestField(req.ReleaseManifest, "release")
+	if relStr == "" {
+		return HandoffResponse{}, errors.New("handoff: manifest has no release number")
+	}
+	rel, perr := strconv.ParseUint(relStr, 10, 64)
+	if perr != nil || rel == 0 {
+		return HandoffResponse{}, errors.New("handoff: invalid release number")
+	}
+	cur := currentBuildRelease()
+	if rel < cur || (rel == cur && manifestMeas != v.measurementHex) {
+		return HandoffResponse{}, fmt.Errorf("handoff: release %d is not newer than %d", rel, cur)
+	}
 
 	var catalog map[string]verify.HardwareRoots
 	loadRoots := handoffRootsCatalog
@@ -161,6 +175,7 @@ func (v *Vault) PrepareHandoff(req HandoffRequest) (HandoffResponse, error) {
 	resp := HandoffResponse{
 		Seeds:       map[string]string{},
 		Passkeys:    map[string][]Passkey{},
+		State:       map[string]string{},
 		GateSecrets: map[string]string{},
 	}
 	for account, seed := range seeds {
@@ -184,16 +199,35 @@ func (v *Vault) PrepareHandoff(req HandoffRequest) (HandoffResponse, error) {
 		}
 		resp.GateSecrets[name] = base64.StdEncoding.EncodeToString(env)
 	}
+	if sec, ok := v.store.(*secureStore); ok {
+		for _, key := range sec.ListKeys() {
+			if strings.HasPrefix(key, "seed:") || key == gateSecretCAKey || key == gateSecretTLSKey {
+				continue // re-wrapped separately under the newcomer's chip key
+			}
+			val, gerr := sec.Get(context.Background(), key)
+			if gerr != nil {
+				return HandoffResponse{}, fmt.Errorf("handoff: read %s: %w", key, gerr)
+			}
+			env, werr := WrapKey(sealPub, val)
+			if werr != nil {
+				return HandoffResponse{}, werr
+			}
+			resp.State[key] = base64.StdEncoding.EncodeToString(env)
+		}
+	}
 	resp.GateCACertPEM = certs.GateCACertPEM
 	resp.TLSCertPEM = certs.TLSCertPEM
 	resp.TLSCSRPEM = certs.TLSCSRPEM
+	v.Freeze()
 	return resp, nil
 }
 
-func manifestMeasurement(manifest string) string {
+func manifestMeasurement(manifest string) string { return manifestField(manifest, "measurement") }
+
+func manifestField(manifest, name string) string {
 	for _, line := range strings.Split(manifest, "\n") {
-		if strings.HasPrefix(line, "measurement=") {
-			return strings.TrimSpace(strings.TrimPrefix(line, "measurement="))
+		if strings.HasPrefix(line, name+"=") {
+			return strings.TrimSpace(strings.TrimPrefix(line, name+"="))
 		}
 	}
 	return ""
@@ -302,9 +336,25 @@ func (v *Vault) PullHandoff(ctx context.Context, oldURL, controlToken, manifest 
 		}
 		gateKeys[name] = key
 	}
-	return v.importRawGateSecrets(gateKeys, ChipSecrets{
+	for key, b64 := range resp.State {
+		raw, derr := base64.StdEncoding.DecodeString(b64)
+		if derr != nil {
+			return fmt.Errorf("handoff: state %s: %w", key, derr)
+		}
+		val, uerr := UnwrapKey(v.sealPriv, raw)
+		if uerr != nil {
+			return fmt.Errorf("handoff: open state %s: %w", key, uerr)
+		}
+		if perr := v.store.Put(ctx, key, val); perr != nil {
+			return fmt.Errorf("handoff: store state %s: %w", key, perr)
+		}
+	}
+	if err := v.importRawGateSecrets(gateKeys, ChipSecrets{
 		GateCACertPEM: resp.GateCACertPEM,
 		TLSCertPEM:    resp.TLSCertPEM,
 		TLSCSRPEM:     resp.TLSCSRPEM,
-	})
+	}); err != nil {
+		return err
+	}
+	return nil
 }

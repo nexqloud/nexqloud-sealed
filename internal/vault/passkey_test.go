@@ -90,6 +90,7 @@ func setupPasskeyAccount(t *testing.T) (*Vault, *testPasskey, *testPasskey, stri
 	env, err := WrapSealedKey(pub, SealedKeyPayload{
 		AccountID: "acct1", Hosts: []string{"api.stripe.com"}, Auth: AuthSpec{Kind: "bearer"}, Key: "k",
 		Passkeys: []Passkey{pk1.pk, pk2.pk}, RecoveryHash: recoveryHashA,
+		Rules: "rules:\n  - service: \"*\"\n    decision: deny\n",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -166,8 +167,8 @@ func TestRuleIDsAndStandinsMustBelongToASealedKey(t *testing.T) {
 	if err := v.RegisterStandin(context.Background(), "sbk_real", "acct1", keyID, ""); err != nil {
 		t.Fatalf("stand-in for the sealed key: %v", err)
 	}
-	if err := v.SetSignedRule(context.Background(), "acct1", keyID, "rules:\n  - service: \"*\"\n    decision: deny\n", 0, Assertion{}); err != nil {
-		t.Fatalf("initial rule for the sealed key: %v", err)
+	if rules, err := v.GetRule(context.Background(), keyID); err != nil || len(rules) == 0 {
+		t.Fatalf("sealed envelope must store initial rules: %v", err)
 	}
 }
 

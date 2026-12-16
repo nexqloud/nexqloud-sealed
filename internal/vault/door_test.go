@@ -39,7 +39,8 @@ func TestDoorEnforcesRules(t *testing.T) {
 	}
 	env := wrapTestKey(t, pub, "acct1", []string{host}, "sk_test_secret")
 
-	if _, err := v.SealKey("acct1", host, env); err != nil {
+	keyID, err := v.SealKey("acct1", host, env)
+	if err != nil {
 		t.Fatalf("seal: %v", err)
 	}
 
@@ -57,10 +58,10 @@ rules:
   - service: "*"
     decision: allow
 `)
-	if err := v.SetRule(context.Background(), "acct1", rules); err != nil {
+	if err := v.SetRule(context.Background(), keyID, rules); err != nil {
 		t.Fatalf("set rule: %v", err)
 	}
-	if err := v.RegisterStandin(context.Background(), "sbk_live_testkey", "acct1", "acct1"); err != nil {
+	if err := v.RegisterStandin(context.Background(), "sbk_live_testkey", "acct1", keyID); err != nil {
 		t.Fatalf("register standin: %v", err)
 	}
 

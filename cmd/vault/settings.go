@@ -17,7 +17,7 @@ var allowedHostSettings = map[string]bool{
 	"NEXQLOUD_VAULT_CONTROL_ADDR":  true,
 	"NEXQLOUD_VAULT_STORE_DIR":     true,
 	"NEXQLOUD_STATE_DEV":           true,
-	"NEXQLOUD_ALLOW_PASSKEY_RESET": true,
+	"NEXQLOUD_STATE_ANCHOR_URL":    true,
 	"NEXQLOUD_VAULT_CLIENT_CA":     true,
 	"NEXQLOUD_VAULT_CLIENT_CA_B64": true,
 	"NEXQLOUD_SOCKS_ADDR":          true,

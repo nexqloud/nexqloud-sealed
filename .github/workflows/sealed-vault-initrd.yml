@@ -73,6 +73,7 @@ jobs:
       - name: Build measured vault initrd
         env:
           GIT_SHA: ${{ github.sha }}
+          RELEASE: ${{ github.run_number }}
         run: |
           set -euo pipefail
           chmod +x .github/workflows/sealed-initrd/build-vault.sh

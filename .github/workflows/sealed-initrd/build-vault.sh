@@ -15,6 +15,7 @@ KATA_VERSION="${KATA_VERSION:-4.0.0}"
 VCPU_TYPE="${VCPU_TYPE:-EPYC-v4}"
 APPEND="${APPEND:-console=ttyS0 earlyprintk=serial,ttyS0 noreplace-smp}"
 GIT_SHA="${GIT_SHA:-unknown}"
+RELEASE="${RELEASE:-0}"
 SKIP_KATA="${SKIP_KATA:-0}"
 FIXED_EPOCH="0"
 
@@ -24,7 +25,7 @@ cd "${ROOT}"
 
 echo "==> building static sealed-vault (dev mode compiled out)"
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -tags sealedprod \
-  -ldflags="-s -w -buildid=" -o "${STAGE}/sealed-vault" ./cmd/vault
+  -ldflags="-s -w -buildid= -X nexqloud-sealed/internal/vault.buildReleaseText=${RELEASE}" -o "${STAGE}/sealed-vault" ./cmd/vault
 chmod 0755 "${STAGE}/sealed-vault"
 
 echo "==> building static /init (cmd/sealed-init)"
@@ -87,6 +88,7 @@ fi
 {
   echo "schema=nexqloud-sealed-vault-initrd/1"
   echo "git_sha=${GIT_SHA}"
+  echo "release=${RELEASE}"
   echo "kata_version=${KATA_VERSION}"
   echo "vcpu_type=${VCPU_TYPE}"
   echo "vcpus=1"

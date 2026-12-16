@@ -43,6 +43,10 @@ func NewDoor(v *Vault) *Door {
 // the stand-in key travels in X-API-Key, the target host/path in X-Gate-Host
 // and X-Gate-Path.
 func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if d.vault.Frozen() {
+		http.Error(w, `{"error":"gate is handing over"}`, http.StatusServiceUnavailable)
+		return
+	}
 	rec, ok := d.resolveAccount(w, r)
 	if !ok {
 		return
@@ -91,6 +95,14 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The rules the stand-in points at must belong to the sealed key for this
+	// service: a stand-in for one secret can never drive another secret's box.
+	if box, berr := d.vault.GetBox(accountID, service); berr != nil || box.KeyID != rec.RuleID {
+		raw := d.decisionReceipt(w, rec, service, r.Method, path, http.StatusForbidden, DecisionDeny, "", "")
+		writeDecision(w, http.StatusForbidden, DecisionDeny)
+		d.vault.PushReceipt(r.Context(), ReceiptPing{AccountID: accountID, AgentID: rec.AgentID, Service: service, Method: r.Method, Path: path, Decision: string(DecisionDeny), Status: http.StatusForbidden, Receipt: raw})
+		return
+	}
 	ruleYAML, err := d.vault.GetRule(r.Context(), rec.RuleID)
 	if err != nil {
 		// No (or unopenable) rule set: fail closed, with a signed receipt.

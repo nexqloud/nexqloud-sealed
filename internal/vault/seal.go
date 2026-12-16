@@ -35,11 +35,15 @@ type AuthSpec struct {
 // and the facts the vault must not take from the control plane.
 type SealedKeyPayload struct {
 	AccountID    string    `json:"account_id"`
+	KeyID        string    `json:"key_id,omitempty"`
+	Service      string    `json:"service,omitempty"`
 	Hosts        []string  `json:"hosts"`
 	Auth         AuthSpec  `json:"auth"`
 	Key          string    `json:"key"`
-	Passkeys     []Passkey `json:"passkeys,omitempty"`
-	RecoveryHash string    `json:"recovery_hash,omitempty"`
+	Passkeys     []Passkey  `json:"passkeys,omitempty"`
+	RecoveryHash string     `json:"recovery_hash,omitempty"`
+	Rules        string     `json:"rules,omitempty"`
+	KeyApproval  *Assertion `json:"key_approval,omitempty"`
 }
 
 // WrapSealedKey seals a structured payload into the v2 envelope.

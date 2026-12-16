@@ -29,10 +29,11 @@ func TestDoorHoldsStripeFormRefund(t *testing.T) {
 
 	pub, _ := ParseSealPublicKey(v.SealPublicKey())
 	env := wrapTestKey(t, pub, "acct1", []string{host}, "sk_live_test")
-	if _, err := v.SealKey("acct1", host, env); err != nil {
+	keyID, err := v.SealKey("acct1", host, env)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := v.SetRule(context.Background(), "acct1", []byte(`
+	if err := v.SetRule(context.Background(), keyID, []byte(`
 rules:
   - service: "`+host+`"
     methods: [POST]
@@ -45,7 +46,7 @@ rules:
 `)); err != nil {
 		t.Fatal(err)
 	}
-	if err := v.RegisterStandin(context.Background(), "sbk_live_form", "acct1", "acct1"); err != nil {
+	if err := v.RegisterStandin(context.Background(), "sbk_live_form", "acct1", keyID); err != nil {
 		t.Fatal(err)
 	}
 	door := NewDoor(v)
