@@ -138,7 +138,7 @@ func New() (*Vault, error) {
 	if err != nil {
 		return nil, err
 	}
-	secured, err := newSecureStore(rawStore, chipWrapKey, signPriv)
+	secured, err := newSecureStore(rawStore, chipWrapKey)
 	if err != nil {
 		return nil, err
 	}

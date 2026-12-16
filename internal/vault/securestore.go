@@ -3,7 +3,7 @@ package vault
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/hkdf"
 	"crypto/sha256"
 	"encoding/hex"
@@ -36,7 +36,6 @@ type secureStore struct {
 	seq       uint64
 	root      string
 	records   map[string]recordMeta
-	signPriv  ed25519.PrivateKey
 	anchorURL string
 	client    *http.Client
 	frozen    atomic.Bool
@@ -84,12 +83,11 @@ func computeRoot(records map[string]recordMeta) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func newSecureStore(base Store, wrap []byte, signPriv ed25519.PrivateKey) (*secureStore, error) {
+func newSecureStore(base Store, wrap []byte) (*secureStore, error) {
 	s := &secureStore{
 		base:     base,
 		wrap:     wrap,
 		records:  map[string]recordMeta{},
-		signPriv: signPriv,
 		client:   &http.Client{Timeout: 15 * time.Second},
 		anchorURL: strings.TrimSpace(os.Getenv("NEXQLOUD_STATE_ANCHOR_URL")),
 	}
@@ -165,22 +163,25 @@ func (s *secureStore) putManifest() error {
 	return s.publishHead()
 }
 
-func (s *secureStore) signHead() (signedHead, error) {
-	h := signedHead{Seq: s.seq, Root: s.root}
-	msg := fmt.Sprintf("sealed-vault-state-head/1\n%d\n%s", h.Seq, h.Root)
-	sig := ed25519.Sign(s.signPriv, []byte(msg))
-	h.Signature = hex.EncodeToString(sig)
-	return h, nil
+func (s *secureStore) anchorMAC(seq uint64, root string) string {
+	key, _ := hkdf.Key(sha256.New, s.wrap, nil, "sealed-vault-state-anchor/1", 32)
+	m := hmac.New(sha256.New, key)
+	fmt.Fprintf(m, "sealed-vault-state-head/1\n%d\n%s", seq, root)
+	return hex.EncodeToString(m.Sum(nil))
 }
 
-func verifyHead(pub ed25519.PublicKey, raw []byte) (signedHead, error) {
+func (s *secureStore) signHead() (signedHead, error) {
+	return signedHead{Seq: s.seq, Root: s.root, Signature: s.anchorMAC(s.seq, s.root)}, nil
+}
+
+func (s *secureStore) verifyHead(raw []byte) (signedHead, error) {
 	var h signedHead
 	if err := json.Unmarshal(raw, &h); err != nil {
 		return h, err
 	}
-	sig, err := hex.DecodeString(h.Signature)
-	if err != nil || !ed25519.Verify(pub, []byte(fmt.Sprintf("sealed-vault-state-head/1\n%d\n%s", h.Seq, h.Root)), sig) {
-		return h, errors.New("state head signature invalid")
+	want := s.anchorMAC(h.Seq, h.Root)
+	if !hmac.Equal([]byte(strings.ToLower(h.Signature)), []byte(want)) {
+		return h, errors.New("state head authentication invalid")
 	}
 	return h, nil
 }
@@ -236,11 +237,7 @@ func (s *secureStore) checkAnchorOnBoot() error {
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("state anchor boot check: status %d", resp.StatusCode)
 	}
-	pub, ok := s.signPriv.Public().(ed25519.PublicKey)
-	if !ok {
-		return errors.New("state anchor: signing key type")
-	}
-	h, err := verifyHead(pub, body)
+	h, err := s.verifyHead(body)
 	if err != nil {
 		return fmt.Errorf("state anchor boot check: %w", err)
 	}

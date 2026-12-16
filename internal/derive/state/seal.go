@@ -10,6 +10,12 @@ import (
 )
 
 func Seal(dek, plaintext []byte) []byte {
+	return SealAAD(dek, plaintext, nil)
+}
+
+// SealAAD seals plaintext and authenticates aad alongside it, so a ciphertext
+// copied to another record name fails to open.
+func SealAAD(dek, plaintext, aad []byte) []byte {
 	aead, err := chacha20poly1305.NewX(dek)
 	if err != nil {
 		panic(fmt.Sprintf("chacha20poly1305.NewX: %v", err))
@@ -20,11 +26,15 @@ func Seal(dek, plaintext []byte) []byte {
 		panic(fmt.Sprintf("generate nonce: %v", err))
 	}
 
-	ciphertext := aead.Seal(nil, nonce, plaintext, nil)
+	ciphertext := aead.Seal(nil, nonce, plaintext, aad)
 	return append(nonce, ciphertext...)
 }
 
 func Open(dek, blob []byte) ([]byte, error) {
+	return OpenAAD(dek, blob, nil)
+}
+
+func OpenAAD(dek, blob, aad []byte) ([]byte, error) {
 	aead, err := chacha20poly1305.NewX(dek)
 	if err != nil {
 		return nil, err
@@ -37,7 +47,7 @@ func Open(dek, blob []byte) ([]byte, error) {
 
 	nonce := blob[:nonceSize]
 	ciphertext := blob[nonceSize:]
-	return aead.Open(nil, nonce, ciphertext, nil)
+	return aead.Open(nil, nonce, ciphertext, aad)
 }
 
 func Zeroize(b []byte) {
