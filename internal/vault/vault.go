@@ -224,6 +224,9 @@ func (v *Vault) SealKeyLocked(accountID, service string, envelope []byte, keyID 
 	if err != nil {
 		return "", "", "", err
 	}
+	if err := v.pinPasskeysFromEnvelope(accountID, payload.Passkeys); err != nil {
+		return "", "", "", err
+	}
 	locked := base64.StdEncoding.EncodeToString(state.Seal(boxKey, plaintext))
 	rec := boxRecord{KeyID: keyID, Locked: true, LockedBox: locked, WrappedSeed: base64.StdEncoding.EncodeToString(wrappedSeed)}
 	raw, err := json.Marshal(rec)
@@ -237,9 +240,6 @@ func (v *Vault) SealKeyLocked(accountID, service string, envelope []byte, keyID 
 		return "", "", "", err
 	}
 	if err := v.store.Put(context.Background(), keyOwnerKey(keyID), []byte(accountID)); err != nil {
-		return "", "", "", err
-	}
-	if err := v.pinPasskeysFromEnvelope(accountID, payload.Passkeys); err != nil {
 		return "", "", "", err
 	}
 	return keyID, locked, rec.WrappedSeed, nil
