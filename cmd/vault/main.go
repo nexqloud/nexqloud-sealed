@@ -178,7 +178,7 @@ func requireControlToken(next http.HandlerFunc) http.HandlerFunc {
 func mergeMux(public, control *http.ServeMux) *http.ServeMux {
 	out := http.NewServeMux()
 	out.Handle("/", public)
-	for _, path := range []string{"/v1/keys", "/v1/rules", "/v1/standins", "/v1/agents/blocked", "/v1/approvals", "/v1/approvals/decide", "/v1/chipsecrets", "/v1/tls/cert", "/v1/passkeys", "/v1/handoff/challenge", "/v1/handoff/claim", "/v1/handoff/pull", "/gate"} {
+	for _, path := range []string{"/v1/keys", "/v1/rules", "/v1/standins", "/v1/agents/blocked", "/v1/approvals", "/v1/approvals/decide", "/v1/chipsecrets", "/v1/tls/cert", "/v1/passkeys", "/v1/passkeys/reset", "/v1/handoff/challenge", "/v1/handoff/claim", "/v1/handoff/pull", "/gate"} {
 		p := path
 		out.HandleFunc(p, func(w http.ResponseWriter, r *http.Request) {
 			control.ServeHTTP(w, r)
