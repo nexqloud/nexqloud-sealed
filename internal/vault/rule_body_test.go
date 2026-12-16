@@ -68,6 +68,68 @@ func TestRefundMissingAmountHeld(t *testing.T) {
 	}
 }
 
+func TestRepeatedFormAmountHeld(t *testing.T) {
+	rs := parseTestRules(t, stripeRefundRules)
+	call := Call{
+		Service: "api.stripe.com",
+		Method:  http.MethodPost,
+		Path:    "/v1/refunds",
+		Headers: http.Header{"Content-Type": {"application/x-www-form-urlencoded"}},
+		Body:    []byte("amount=1&amount=50000"),
+	}
+	if got := rs.Evaluate(call); got != DecisionHold {
+		t.Fatalf("repeated form amount: decision = %s, want hold", got)
+	}
+}
+
+func TestRepeatedJSONAmountHeld(t *testing.T) {
+	rs := parseTestRules(t, stripeRefundRules)
+	call := Call{
+		Service: "api.stripe.com",
+		Method:  http.MethodPost,
+		Path:    "/v1/refunds",
+		Headers: http.Header{"Content-Type": {"application/json"}},
+		Body:    []byte(`{"amount":1,"amount":50000}`),
+	}
+	if got := rs.Evaluate(call); got != DecisionHold {
+		t.Fatalf("duplicate JSON amount: decision = %s, want hold", got)
+	}
+}
+
+func TestNestedDuplicateJSONHeld(t *testing.T) {
+	rs := parseTestRules(t, stripeRefundRules)
+	call := Call{
+		Service: "api.stripe.com",
+		Method:  http.MethodPost,
+		Path:    "/v1/refunds",
+		Headers: http.Header{"Content-Type": {"application/json"}},
+		Body:    []byte(`{"nested":{"amount":1},"nested":{"amount":52}}`),
+	}
+	if got := rs.Evaluate(call); got != DecisionHold {
+		t.Fatalf("duplicate nested JSON: decision = %s, want hold", got)
+	}
+}
+
+func TestMultipartSingleAmountAllowedAndRepeatedHeld(t *testing.T) {
+	rs := parseTestRules(t, stripeRefundRules)
+	body := "--b\r\nContent-Disposition: form-data; name=\"amount\"\r\n\r\n50\r\n--b--\r\n"
+	call := Call{
+		Service: "api.stripe.com",
+		Method:  http.MethodPost,
+		Path:    "/v1/refunds",
+		Headers: http.Header{"Content-Type": {`multipart/form-data; boundary=b`}},
+		Body:    []byte(body),
+	}
+	if got := rs.Evaluate(call); got != DecisionAllow {
+		t.Fatalf("single multipart amount: decision = %s, want allow", got)
+	}
+	dup := "--b\r\nContent-Disposition: form-data; name=\"amount\"\r\n\r\n50\r\n--b\r\nContent-Disposition: form-data; name=\"amount\"\r\n\r\n50000\r\n--b--\r\n"
+	call.Body = []byte(dup)
+	if got := rs.Evaluate(call); got != DecisionHold {
+		t.Fatalf("repeated multipart amount: decision = %s, want hold", got)
+	}
+}
+
 func TestRefundGarbageBodyHeld(t *testing.T) {
 	rs := parseTestRules(t, stripeRefundRules)
 	call := Call{

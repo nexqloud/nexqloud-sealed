@@ -152,6 +152,25 @@ func TestRuleChangeNeedsSignedPasskey(t *testing.T) {
 	}
 }
 
+func TestRuleIDsAndStandinsMustBelongToASealedKey(t *testing.T) {
+	v, _, _, keyID := setupPasskeyAccount(t)
+	// An invented rule id cannot receive an unsigned rule on a passkey account.
+	if err := v.SetSignedRule(context.Background(), "acct1", "rule_invented", "rules:\n  - service: \"*\"\n    decision: allow\n", 0, Assertion{}); err == nil {
+		t.Fatal("unsigned rule on an invented rule id must be refused")
+	}
+	// A stand-in cannot point at an invented rule id either.
+	if err := v.RegisterStandin(context.Background(), "sbk_fake", "acct1", "rule_invented", ""); err == nil {
+		t.Fatal("stand-in for an invented rule id must be refused")
+	}
+	// The real sealed key still accepts its stand-in and initial unsigned rule.
+	if err := v.RegisterStandin(context.Background(), "sbk_real", "acct1", keyID, ""); err != nil {
+		t.Fatalf("stand-in for the sealed key: %v", err)
+	}
+	if err := v.SetSignedRule(context.Background(), "acct1", keyID, "rules:\n  - service: \"*\"\n    decision: deny\n", 0, Assertion{}); err != nil {
+		t.Fatalf("initial rule for the sealed key: %v", err)
+	}
+}
+
 func TestAddPasskeyNeedsExistingPasskey(t *testing.T) {
 	v, pk1, _, _ := setupPasskeyAccount(t)
 	pk3 := newTestPasskey(t, "yubikey")

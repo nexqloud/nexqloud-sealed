@@ -577,11 +577,11 @@ func (v *Vault) RuleVersion(ruleID string) (int, string) {
 // (a reconcile after restart) is accepted.
 func (v *Vault) SetSignedRule(ctx context.Context, accountID, ruleID, rule string, version int, assertion Assertion) error {
 	owner, err := v.KeyOwner(ruleID)
-	if err == nil && owner != "" && owner != accountID {
-		return errors.New("vault: rule id belongs to another account")
+	if err != nil || owner == "" {
+		return errors.New("vault: rule id has no sealed key")
 	}
-	if owner == "" {
-		owner = accountID
+	if owner != accountID {
+		return errors.New("vault: rule id belongs to another account")
 	}
 	if !v.HasPasskeys(owner) {
 		return errors.New("vault: account has no passkey to sign a rule change")
@@ -655,6 +655,11 @@ func (v *Vault) LookupStandin(ctx context.Context, standin string) (StandinRecor
 func (v *Vault) RegisterStandin(ctx context.Context, standin, accountID, ruleID string, agentID ...string) error {
 	if ruleID == "" {
 		ruleID = accountID
+	}
+	if v.HasPasskeys(accountID) {
+		if owner, err := v.KeyOwner(ruleID); err != nil || owner != accountID {
+			return errors.New("vault: stand-in rule id has no sealed key for this account")
+		}
 	}
 	agent := ""
 	if len(agentID) > 0 {

@@ -3,6 +3,7 @@ package vault
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -58,7 +59,13 @@ func formField(body []byte, field string) (float64, bool) {
 	if err != nil {
 		return 0, false
 	}
-	return numericString(vals.Get(field))
+	// A repeated field is ambiguous: refuse to pick one value, because the
+	// upstream could read the other. The rule treats this as an unreadable
+	// field (fail closed toward ask).
+	if len(vals[field]) != 1 {
+		return 0, false
+	}
+	return numericString(vals[field][0])
 }
 
 func multipartField(body []byte, boundary, field string) (float64, bool) {
@@ -66,28 +73,94 @@ func multipartField(body []byte, boundary, field string) (float64, bool) {
 		return 0, false
 	}
 	reader := multipart.NewReader(bytes.NewReader(body), boundary)
+	var found *float64
 	for {
 		part, err := reader.NextPart()
+		if err == io.EOF {
+			break
+		}
 		if err != nil {
 			return 0, false
 		}
 		if part.FormName() == field {
 			data, err := io.ReadAll(io.LimitReader(part, 4096))
 			part.Close()
-			if err != nil {
+			if err != nil || found != nil {
+				return 0, false // repeated field is ambiguous
+			}
+			v, ok := numericString(strings.TrimSpace(string(data)))
+			if !ok {
 				return 0, false
 			}
-			return numericString(strings.TrimSpace(string(data)))
+			found = &v
+			continue
 		}
 		part.Close()
 	}
+	if found == nil {
+		return 0, false
+	}
+	return *found, true
+}
+
+var errDuplicateJSONKey = errors.New("duplicate json key")
+
+// decodeJSONStrict parses JSON while rejecting duplicate object keys at any
+// depth, so two parsers can never disagree about a field's value.
+func decodeJSONStrict(dec *json.Decoder) (any, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if delim, ok := tok.(json.Delim); ok {
+		switch delim {
+		case '{':
+			out := map[string]any{}
+			for dec.More() {
+				kt, err := dec.Token()
+				if err != nil {
+					return nil, err
+				}
+				key, ok := kt.(string)
+				if !ok {
+					return nil, errors.New("invalid json object key")
+				}
+				if _, dup := out[key]; dup {
+					return nil, errDuplicateJSONKey
+				}
+				v, err := decodeJSONStrict(dec)
+				if err != nil {
+					return nil, err
+				}
+				out[key] = v
+			}
+			if _, err := dec.Token(); err != nil {
+				return nil, err
+			}
+			return out, nil
+		case '[':
+			out := []any{}
+			for dec.More() {
+				v, err := decodeJSONStrict(dec)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, v)
+			}
+			if _, err := dec.Token(); err != nil {
+				return nil, err
+			}
+			return out, nil
+		}
+	}
+	return tok, nil
 }
 
 func jsonField(body []byte, field string) (float64, bool) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
-	var root any
-	if err := dec.Decode(&root); err != nil {
+	root, err := decodeJSONStrict(dec)
+	if err != nil {
 		return 0, false
 	}
 	var cur any = root

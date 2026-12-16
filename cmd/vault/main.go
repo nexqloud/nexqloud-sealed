@@ -583,6 +583,11 @@ func (s *server) handleRules(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		accountID = owner
+	} else if ruleID != accountID || s.vault.HasPasskeys(accountID) {
+		// A rule id that is not a sealed key's id is only allowed for legacy
+		// account-keyed rule sets on accounts without passkeys.
+		http.Error(w, "rule id has no sealed key", http.StatusForbidden)
+		return
 	}
 	if s.vault.HasPasskeys(accountID) {
 		version, assertion := req.Version, req.Assertion
