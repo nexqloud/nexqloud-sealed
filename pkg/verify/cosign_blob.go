@@ -235,10 +235,10 @@ func verifyGitHubActionsIdentity(cert *x509.Certificate) error {
 		sanURI = u.String()
 		break
 	}
-	if sanURI == "" || !strings.HasPrefix(sanURI, DefaultWorkflowSANPrefix) {
-		return fmt.Errorf("SAN URI %q not an allowed sealed-initrd workflow identity", sanURI)
+	ref, ok := workflowSANRef(sanURI)
+	if !ok {
+		return fmt.Errorf("SAN URI %q not an allowed sealed-release workflow identity", sanURI)
 	}
-	ref := strings.TrimPrefix(sanURI, DefaultWorkflowSANPrefix)
 	if !allowedWorkflowRef(ref) {
 		return fmt.Errorf("workflow ref %q not allowed", ref)
 	}
@@ -258,6 +258,25 @@ func verifyGitHubActionsIdentity(cert *x509.Certificate) error {
 		return fmt.Errorf("repo %q not allowed", repo)
 	}
 	return nil
+}
+
+// allowedWorkflowSANs are the release workflows in this repo whose keyless
+// Sigstore signatures may authorise a release (sealed-initrd for the AI shim,
+// sealed-vault-initrd for the vault).
+var allowedWorkflowSANs = []string{
+	DefaultWorkflowSANPrefix,
+	"https://github.com/nexqloud/nexqloud-sealed/.github/workflows/sealed-vault-initrd.yml@",
+}
+
+// workflowSANRef splits a Fulcio SAN URI into its workflow-prefix match and the
+// git ref the workflow ran on.
+func workflowSANRef(sanURI string) (string, bool) {
+	for _, prefix := range allowedWorkflowSANs {
+		if strings.HasPrefix(sanURI, prefix) {
+			return strings.TrimPrefix(sanURI, prefix), true
+		}
+	}
+	return "", false
 }
 
 func allowedWorkflowRef(ref string) bool {
