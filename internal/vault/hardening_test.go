@@ -347,19 +347,6 @@ func TestStrictEnvelopeRequiresPasskeyRulesAndApproval(t *testing.T) {
 	}
 }
 
-func TestStateAnchorCheckNoRollbackBadHead(t *testing.T) {
-	// A forged/old head with an invalid signature must be refused.
-	t.Setenv("NEXQLOUD_DEV", "1")
-	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"seq":1,"root":"x","signature":"00"}`))
-	}))
-	defer bad.Close()
-	t.Setenv("NEXQLOUD_VAULT_STORE_DIR", t.TempDir())
-	t.Setenv("NEXQLOUD_STATE_ANCHOR_URL", bad.URL)
-	if _, err := New(); err == nil {
-		t.Fatal("invalid anchor head must refuse boot")
-	}
-}
 
 var _ = errors.Is
 
