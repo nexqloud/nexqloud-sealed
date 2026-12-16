@@ -1,0 +1,409 @@
+package vault
+
+import (
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"nexqloud-sealed/internal/derive/state"
+)
+
+// Passkeys are the customer's WebAuthn credentials. The first one rides inside
+// the customer's first sealed envelope and is pinned with the account seed;
+// every later change (rules, approving a hold, un-pausing/unblocking, adding a
+// passkey) must carry a WebAuthn assertion from an existing passkey, verified
+// here inside the chip.
+
+type Passkey struct {
+	ID        string `json:"id"`         // credential id (base64url)
+	PublicKey string `json:"public_key"` // base64 (raw P-256 point, SPKI DER, or ed25519 raw)
+	SignCount uint32 `json:"sign_count"`
+	Label     string `json:"label,omitempty"`
+}
+
+type Assertion struct {
+	CredentialID     string `json:"credential_id"`
+	AuthenticatorData string `json:"authenticator_data"`
+	ClientDataJSON   string `json:"client_data_json"`
+	Signature        string `json:"signature"`
+}
+
+func passkeyStoreKey(accountID string) string { return "passkeys:" + accountID }
+
+func derivePasskeyKey(seed []byte, accountID string) []byte {
+	return deriveBoxKey(seed, accountID, "--passkeys--")
+}
+
+func decodeB64Flexible(s string) ([]byte, error) {
+	s = strings.TrimSpace(s)
+	if b, err := base64.RawURLEncoding.DecodeString(s); err == nil {
+		return b, nil
+	}
+	if b, err := base64.URLEncoding.DecodeString(s); err == nil {
+		return b, nil
+	}
+	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
+		return b, nil
+	}
+	return nil, errors.New("invalid base64")
+}
+
+func parsePasskeyPublicKey(s string) (any, error) {
+	raw, err := decodeB64Flexible(s)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == 32 {
+		return ed25519.PublicKey(raw), nil
+	}
+	if len(raw) == 65 && raw[0] == 4 {
+		x, y := new(big.Int).SetBytes(raw[1:33]), new(big.Int).SetBytes(raw[33:])
+		pub := &ecdsa.PublicKey{Curve: elliptic.P256(), X: x, Y: y}
+		if !pub.Curve.IsOnCurve(x, y) {
+			return nil, errors.New("public key is not on P-256")
+		}
+		return pub, nil
+	}
+	if k, err := x509.ParsePKIXPublicKey(raw); err == nil {
+		return k, nil
+	}
+	return nil, errors.New("unsupported passkey public key")
+}
+
+func (v *Vault) loadPasskeys(accountID string) ([]Passkey, error) {
+	raw, err := v.store.Get(contextBg(), passkeyStoreKey(accountID))
+	if err != nil {
+		return nil, nil
+	}
+	wrapped, err := base64.StdEncoding.DecodeString(string(raw))
+	if err != nil {
+		return nil, err
+	}
+	seed, _, err := v.loadOrCreateSeed(accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer state.Zeroize(seed)
+	plaintext, err := state.Open(derivePasskeyKey(seed, accountID), wrapped)
+	if err != nil {
+		return nil, err
+	}
+	var list []Passkey
+	if err := json.Unmarshal(plaintext, &list); err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+func (v *Vault) savePasskeys(accountID string, list []Passkey) error {
+	seed, _, err := v.loadOrCreateSeed(accountID)
+	if err != nil {
+		return err
+	}
+	defer state.Zeroize(seed)
+	plaintext, err := json.Marshal(list)
+	if err != nil {
+		return err
+	}
+	wrapped := state.Seal(derivePasskeyKey(seed, accountID), plaintext)
+	return v.store.Put(contextBg(), passkeyStoreKey(accountID), []byte(base64.StdEncoding.EncodeToString(wrapped)))
+}
+
+// HasPasskeys reports whether the account has passkey enforcement enabled.
+func (v *Vault) HasPasskeys(accountID string) bool {
+	list, err := v.loadPasskeys(accountID)
+	return err == nil && len(list) > 0
+}
+
+func (v *Vault) pinPasskeysFromEnvelope(accountID string, passkeys []Passkey) error {
+	if len(passkeys) == 0 {
+		return nil
+	}
+	existing, err := v.loadPasskeys(accountID)
+	if err != nil {
+		return err
+	}
+	if len(existing) > 0 {
+		return errors.New("vault: account already has passkeys; add more with a signed assertion")
+	}
+	seen := map[string]bool{}
+	for i := range passkeys {
+		p := &passkeys[i]
+		if p.ID == "" || p.PublicKey == "" {
+			return errors.New("vault: passkey needs id and public_key")
+		}
+		if _, err := parsePasskeyPublicKey(p.PublicKey); err != nil {
+			return fmt.Errorf("vault: passkey %s: %w", p.ID, err)
+		}
+		if seen[p.ID] {
+			return errors.New("vault: duplicate passkey id")
+		}
+		seen[p.ID] = true
+	}
+	if len(passkeys) < 2 {
+		return errors.New("vault: require two passkeys at setup so one can be lost")
+	}
+	return v.savePasskeys(accountID, passkeys)
+}
+
+// AddPasskey adds or replaces a passkey after verifying an assertion from an
+// existing passkey over the action and the new passkey.
+func (v *Vault) AddPasskey(accountID string, newPasskey Passkey, assertion Assertion) error {
+	if newPasskey.ID == "" || newPasskey.PublicKey == "" {
+		return errors.New("vault: passkey needs id and public_key")
+	}
+	if _, err := parsePasskeyPublicKey(newPasskey.PublicKey); err != nil {
+		return fmt.Errorf("vault: passkey: %w", err)
+	}
+	list, err := v.loadPasskeys(accountID)
+	if err != nil {
+		return err
+	}
+	if len(list) == 0 {
+		return errors.New("vault: no passkey yet; the first one must be sealed in the envelope")
+	}
+	challenge, err := passkeyAddChallenge(accountID, newPasskey)
+	if err != nil {
+		return err
+	}
+	if err := v.verifyAssertion(accountID, challenge, assertion); err != nil {
+		return err
+	}
+	replaced := false
+	for i := range list {
+		if list[i].ID == newPasskey.ID {
+			list[i] = newPasskey
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		list = append(list, newPasskey)
+	}
+	return v.savePasskeys(accountID, list)
+}
+
+// VerifySignedRule verifies the passkey assertion bound to a rule payload: the
+// WebAuthn challenge is sha256(canonical {account_id, rule_id, rule, version}).
+func (v *Vault) VerifySignedRule(accountID, ruleID, rule string, version int, assertion Assertion) error {
+	if version <= 0 {
+		return errors.New("vault: rule version must be positive")
+	}
+	challenge, err := ruleChallenge(accountID, ruleID, rule, version)
+	if err != nil {
+		return err
+	}
+	return v.verifyAssertion(accountID, challenge, assertion)
+}
+
+// VerifyApprovalDecision verifies the assertion for an approve decision.
+func (v *Vault) VerifyApprovalDecision(accountID, approvalID, decision string, assertion Assertion) error {
+	challenge, err := approvalChallenge(accountID, approvalID, decision)
+	if err != nil {
+		return err
+	}
+	return v.verifyAssertion(accountID, challenge, assertion)
+}
+
+// VerifyAgentBlocked verifies the assertion for unblocking an agent.
+func (v *Vault) VerifyAgentBlocked(accountID, agentID string, blocked bool, assertion Assertion) error {
+	challenge, err := agentBlockedChallenge(accountID, agentID, blocked)
+	if err != nil {
+		return err
+	}
+	return v.verifyAssertion(accountID, challenge, assertion)
+}
+
+func canonicalChallenge(v any) ([]byte, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(b)
+	return sum[:], nil
+}
+
+func ruleChallenge(accountID, ruleID, rule string, version int) ([]byte, error) {
+	return canonicalChallenge(struct {
+		Action    string `json:"action"`
+		AccountID string `json:"account_id"`
+		RuleID    string `json:"rule_id"`
+		Rule      string `json:"rule"`
+		Version   int    `json:"version"`
+	}{"set_rule", accountID, ruleID, rule, version})
+}
+
+func approvalChallenge(accountID, approvalID, decision string) ([]byte, error) {
+	return canonicalChallenge(struct {
+		Action     string `json:"action"`
+		AccountID  string `json:"account_id"`
+		ApprovalID string `json:"approval_id"`
+		Decision   string `json:"decision"`
+	}{"approval", accountID, approvalID, decision})
+}
+
+func agentBlockedChallenge(accountID, agentID string, blocked bool) ([]byte, error) {
+	return canonicalChallenge(struct {
+		Action    string `json:"action"`
+		AccountID string `json:"account_id"`
+		AgentID   string `json:"agent_id"`
+		Blocked   bool   `json:"blocked"`
+	}{"agent_blocked", accountID, agentID, blocked})
+}
+
+func passkeyAddChallenge(accountID string, p Passkey) ([]byte, error) {
+	return canonicalChallenge(struct {
+		Action    string  `json:"action"`
+		AccountID string  `json:"account_id"`
+		Passkey   Passkey `json:"passkey"`
+	}{"passkey_add", accountID, p})
+}
+
+func allowedPasskeyOrigins() []string {
+	raw := strings.TrimSpace(os.Getenv("NEXQLOUD_PASSKEY_ORIGINS"))
+	var out []string
+	for _, o := range strings.Split(raw, ",") {
+		if o = strings.TrimSpace(o); o != "" {
+			out = append(out, strings.TrimRight(o, "/"))
+		}
+	}
+	return out
+}
+
+func passkeyRPID(origin string) string {
+	if rp := strings.TrimSpace(os.Getenv("NEXQLOUD_PASSKEY_RPID")); rp != "" {
+		return rp
+	}
+	if u, err := url.Parse(origin); err == nil {
+		return u.Hostname()
+	}
+	return ""
+}
+
+// verifyAssertion checks a WebAuthn assertion against the account's passkeys
+// for the expected challenge (derived from what is being approved).
+func (v *Vault) verifyAssertion(accountID string, expectedChallenge []byte, a Assertion) error {
+	if a.CredentialID == "" || a.AuthenticatorData == "" || a.ClientDataJSON == "" || a.Signature == "" {
+		return errors.New("vault: incomplete passkey assertion")
+	}
+	list, err := v.loadPasskeys(accountID)
+	if err != nil {
+		return err
+	}
+	idx := -1
+	for i := range list {
+		if list[i].ID == a.CredentialID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return errors.New("vault: unknown passkey")
+	}
+	pk := list[idx]
+	pub, err := parsePasskeyPublicKey(pk.PublicKey)
+	if err != nil {
+		return err
+	}
+
+	clientDataRaw, err := decodeB64Flexible(a.ClientDataJSON)
+	if err != nil {
+		return fmt.Errorf("vault: client data: %w", err)
+	}
+	var cd struct {
+		Type      string `json:"type"`
+		Challenge string `json:"challenge"`
+		Origin    string `json:"origin"`
+	}
+	if err := json.Unmarshal(clientDataRaw, &cd); err != nil {
+		return fmt.Errorf("vault: client data json: %w", err)
+	}
+	if cd.Type != "webauthn.get" {
+		return errors.New("vault: passkey assertion type must be webauthn.get")
+	}
+	gotChallenge, err := decodeB64Flexible(cd.Challenge)
+	if err != nil || !hmacEqual(gotChallenge, expectedChallenge) {
+		return errors.New("vault: passkey challenge does not match what is being approved")
+	}
+	origins := allowedPasskeyOrigins()
+	if len(origins) == 0 {
+		return errors.New("vault: no passkey origins configured")
+	}
+	originOK := false
+	for _, o := range origins {
+		if strings.EqualFold(o, strings.TrimRight(cd.Origin, "/")) {
+			originOK = true
+			break
+		}
+	}
+	if !originOK {
+		return fmt.Errorf("vault: passkey origin %q not allowed", cd.Origin)
+	}
+
+	authData, err := decodeB64Flexible(a.AuthenticatorData)
+	if err != nil || len(authData) < 37 {
+		return errors.New("vault: invalid authenticator data")
+	}
+	rpHash := sha256.Sum256([]byte(passkeyRPID(cd.Origin)))
+	if len(authData) < 32 || !hmacEqual(authData[:32], rpHash[:]) {
+		return errors.New("vault: passkey relying party does not match")
+	}
+	flags := authData[32]
+	if flags&0x01 == 0 {
+		return errors.New("vault: passkey user not present")
+	}
+	if flags&0x04 == 0 {
+		return errors.New("vault: passkey user not verified")
+	}
+	signCount := binary.BigEndian.Uint32(authData[33:37])
+	if pk.SignCount > 0 && signCount <= pk.SignCount {
+		return errors.New("vault: passkey assertion replayed (sign count did not advance)")
+	}
+
+	sig, err := decodeB64Flexible(a.Signature)
+	if err != nil {
+		return errors.New("vault: invalid passkey signature encoding")
+	}
+	clientHash := sha256.Sum256(clientDataRaw)
+	toVerify := append(append([]byte{}, authData...), clientHash[:]...)
+	switch key := pub.(type) {
+	case *ecdsa.PublicKey:
+		if !ecdsa.VerifyASN1(key, toVerify, sig) {
+			return errors.New("vault: passkey signature invalid")
+		}
+	case ed25519.PublicKey:
+		if !ed25519.Verify(key, toVerify, sig) {
+			return errors.New("vault: passkey signature invalid")
+		}
+	default:
+		return errors.New("vault: unsupported passkey key type")
+	}
+	list[idx].SignCount = signCount
+	return v.savePasskeys(accountID, list)
+}
+
+func hmacEqual(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	var v byte
+	for i := range a {
+		v |= a[i] ^ b[i]
+	}
+	return v == 0
+}
+
+// nowUTC is separate for tests.
+var nowUTC = func() time.Time { return time.Now().UTC() }

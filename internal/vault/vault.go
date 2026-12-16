@@ -2,6 +2,7 @@ package vault
 
 import (
 	"bytes"
+	"errors"
 	"context"
 	"crypto/ecdh"
 	"crypto/ed25519"
@@ -235,7 +236,24 @@ func (v *Vault) SealKeyLocked(accountID, service string, envelope []byte, keyID 
 	if err := v.recordGatedHost(context.Background(), service); err != nil {
 		return "", "", "", err
 	}
+	if err := v.store.Put(context.Background(), keyOwnerKey(keyID), []byte(accountID)); err != nil {
+		return "", "", "", err
+	}
+	if err := v.pinPasskeysFromEnvelope(accountID, payload.Passkeys); err != nil {
+		return "", "", "", err
+	}
 	return keyID, locked, rec.WrappedSeed, nil
+}
+
+func keyOwnerKey(keyID string) string { return "keyowner:" + keyID }
+
+// KeyOwner returns the account a gate key id belongs to.
+func (v *Vault) KeyOwner(keyID string) (string, error) {
+	raw, err := v.store.Get(contextBg(), keyOwnerKey(keyID))
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
 }
 
 // ImportLockedBox restores a box the control plane stored (no envelope needed).
@@ -505,7 +523,68 @@ func standinFingerprint(standin string) string {
 // SetRule stores the account's active rule set (YAML). Rule text is not a
 // secret, so it is stored as-is; only the key is sealed.
 func (v *Vault) SetRule(ctx context.Context, accountID string, ruleYAML []byte) error {
+	owner := accountID
+	if o, err := v.KeyOwner(accountID); err == nil && o != "" {
+		owner = o
+	}
+	if v.HasPasskeys(owner) {
+		return errSignedRuleRequired
+	}
 	return v.store.Put(ctx, rulesStoreKey(accountID), ruleYAML)
+}
+
+var errSignedRuleRequired = errors.New("vault: rule change requires a signed passkey assertion")
+
+type ruleVersionRecord struct {
+	Version int    `json:"version"`
+	Rule    string `json:"rule"`
+}
+
+// RuleVersion returns the stored signed rule version and rule text for a rule id.
+func (v *Vault) RuleVersion(ruleID string) (int, string) {
+	raw, err := v.store.Get(contextBg(), "rulever:"+ruleID)
+	if err != nil {
+		return 0, ""
+	}
+	var rec ruleVersionRecord
+	if json.Unmarshal(raw, &rec) != nil {
+		return 0, ""
+	}
+	return rec.Version, rec.Rule
+}
+
+// SetSignedRule stores a passkey-signed rule set after verifying the assertion
+// over (account, rule_id, rule, version). Re-pushing the same version and rule
+// (a reconcile after restart) is accepted.
+func (v *Vault) SetSignedRule(ctx context.Context, accountID, ruleID, rule string, version int, assertion Assertion) error {
+	owner, err := v.KeyOwner(ruleID)
+	if err == nil && owner != "" && owner != accountID {
+		return errors.New("vault: rule id belongs to another account")
+	}
+	if owner == "" {
+		owner = accountID
+	}
+	if !v.HasPasskeys(owner) {
+		return errors.New("vault: account has no passkey to sign a rule change")
+	}
+	curVer, curRule := v.RuleVersion(ruleID)
+	if version == curVer && rule == curRule {
+		return nil
+	}
+	if version <= curVer {
+		return fmt.Errorf("vault: rule version %d is not newer than %d", version, curVer)
+	}
+	if err := v.VerifySignedRule(owner, ruleID, rule, version, assertion); err != nil {
+		return err
+	}
+	if err := v.store.Put(ctx, rulesStoreKey(ruleID), []byte(rule)); err != nil {
+		return err
+	}
+	b, err := json.Marshal(ruleVersionRecord{Version: version, Rule: rule})
+	if err != nil {
+		return err
+	}
+	return v.store.Put(ctx, "rulever:"+ruleID, b)
 }
 
 // GetRule loads the account's active rule set.

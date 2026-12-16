@@ -59,6 +59,7 @@ func main() {
 	controlMux.Handle("/gate", srv.requireReady(requireControlToken(srv.handleGate)))
 	controlMux.HandleFunc("/v1/chipsecrets", srv.requireReady(requireControlToken(srv.handleChipSecrets)))
 	controlMux.HandleFunc("/v1/tls/cert", srv.requireReady(requireControlToken(srv.handleTLSCert)))
+	controlMux.HandleFunc("/v1/passkeys", srv.requireReady(requireControlToken(srv.handlePasskeys)))
 	controlMux.HandleFunc("/v1/handoff/challenge", srv.requireReady(requireControlToken(srv.handleHandoffChallenge)))
 	controlMux.HandleFunc("/v1/handoff/claim", srv.requireReady(requireControlToken(srv.handleHandoffClaim)))
 	controlMux.HandleFunc("/v1/handoff/pull", srv.requireReady(requireControlToken(srv.handleHandoffPull)))
@@ -176,7 +177,7 @@ func requireControlToken(next http.HandlerFunc) http.HandlerFunc {
 func mergeMux(public, control *http.ServeMux) *http.ServeMux {
 	out := http.NewServeMux()
 	out.Handle("/", public)
-	for _, path := range []string{"/v1/keys", "/v1/rules", "/v1/standins", "/v1/agents/blocked", "/v1/approvals", "/v1/approvals/decide", "/v1/chipsecrets", "/v1/tls/cert", "/v1/handoff/challenge", "/v1/handoff/claim", "/v1/handoff/pull", "/gate"} {
+	for _, path := range []string{"/v1/keys", "/v1/rules", "/v1/standins", "/v1/agents/blocked", "/v1/approvals", "/v1/approvals/decide", "/v1/chipsecrets", "/v1/tls/cert", "/v1/passkeys", "/v1/handoff/challenge", "/v1/handoff/claim", "/v1/handoff/pull", "/gate"} {
 		p := path
 		out.HandleFunc(p, func(w http.ResponseWriter, r *http.Request) {
 			control.ServeHTTP(w, r)
@@ -263,6 +264,35 @@ func (s *server) handleChipSecrets(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+// POST /v1/passkeys {account_id, passkey, assertion} adds/replaces a passkey
+// (needs an assertion from an existing passkey; the first ones come sealed in
+// the first envelope).
+func (s *server) handlePasskeys(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		AccountID string         `json:"account_id"`
+		Passkey   vault.Passkey  `json:"passkey"`
+		Assertion vault.Assertion `json:"assertion"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if req.AccountID == "" {
+		http.Error(w, "account_id is required", http.StatusBadRequest)
+		return
+	}
+	if err := s.vault.AddPasskey(req.AccountID, req.Passkey, req.Assertion); err != nil {
+		log.Printf("add passkey refused: %v", err)
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // Handoff endpoints: a new measured vault proves itself to this one and
@@ -466,6 +496,12 @@ func (s *server) handleRules(w http.ResponseWriter, r *http.Request) {
 		AccountID string `json:"account_id"`
 		RuleID    string `json:"rule_id"`
 		Rule      string `json:"rule"`
+		RuleProof *struct {
+			Version   int              `json:"version"`
+			Assertion vault.Assertion  `json:"assertion"`
+		} `json:"rule_proof"`
+		Version   int             `json:"version"`
+		Assertion vault.Assertion `json:"assertion"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
@@ -481,6 +517,27 @@ func (s *server) handleRules(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, err := vault.ParseRules([]byte(req.Rule)); err != nil {
 		http.Error(w, "invalid rule: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	accountID := req.AccountID
+	if owner, err := s.vault.KeyOwner(ruleID); err == nil && owner != "" {
+		if accountID != "" && accountID != owner {
+			http.Error(w, "rule id belongs to another account", http.StatusForbidden)
+			return
+		}
+		accountID = owner
+	}
+	if s.vault.HasPasskeys(accountID) {
+		version, assertion := req.Version, req.Assertion
+		if req.RuleProof != nil {
+			version, assertion = req.RuleProof.Version, req.RuleProof.Assertion
+		}
+		if err := s.vault.SetSignedRule(r.Context(), accountID, ruleID, req.Rule, version, assertion); err != nil {
+			log.Printf("signed rule refused: %v", err)
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if err := s.vault.SetRule(r.Context(), ruleID, []byte(req.Rule)); err != nil {
@@ -528,9 +585,10 @@ func (s *server) handleAgentBlocked(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		AccountID string `json:"account_id"`
-		AgentID   string `json:"agent_id"`
-		Blocked   bool   `json:"blocked"`
+		AccountID string          `json:"account_id"`
+		AgentID   string          `json:"agent_id"`
+		Blocked   bool            `json:"blocked"`
+		Assertion vault.Assertion `json:"assertion"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
@@ -539,6 +597,12 @@ func (s *server) handleAgentBlocked(w http.ResponseWriter, r *http.Request) {
 	if req.AccountID == "" || req.AgentID == "" {
 		http.Error(w, "account_id and agent_id are required", http.StatusBadRequest)
 		return
+	}
+	if !req.Blocked && s.vault.HasPasskeys(req.AccountID) {
+		if err := s.vault.VerifyAgentBlocked(req.AccountID, req.AgentID, req.Blocked, req.Assertion); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
 	}
 	if err := s.vault.SetAgentBlocked(r.Context(), req.AccountID, req.AgentID, req.Blocked); err != nil {
 		log.Printf("set agent blocked: %v", err)
@@ -578,10 +642,11 @@ func (s *server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		AccountID  string `json:"account_id"`
-		ApprovalID string `json:"approval_id"`
-		Decision   string `json:"decision"`
-		DecidedBy  string `json:"decided_by"`
+		AccountID  string          `json:"account_id"`
+		ApprovalID string          `json:"approval_id"`
+		Decision   string          `json:"decision"`
+		DecidedBy  string          `json:"decided_by"`
+		Assertion  vault.Assertion `json:"assertion"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
@@ -590,6 +655,12 @@ func (s *server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 	if req.AccountID == "" || req.ApprovalID == "" {
 		http.Error(w, "account_id and approval_id are required", http.StatusBadRequest)
 		return
+	}
+	if req.Decision == "approve" && s.vault.HasPasskeys(req.AccountID) {
+		if err := s.vault.VerifyApprovalDecision(req.AccountID, req.ApprovalID, req.Decision, req.Assertion); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
 	}
 	ap, err := s.vault.DecideApproval(r.Context(), req.AccountID, req.ApprovalID, req.Decision, req.DecidedBy)
 	if err != nil {

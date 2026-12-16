@@ -12,6 +12,8 @@ import (
 var allowedHostSettings = map[string]bool{
 	"NEXQLOUD_VAULT_ADDR":          true,
 	"NEXQLOUD_VAULT_HOST":          true,
+	"NEXQLOUD_PASSKEY_ORIGINS":     true,
+	"NEXQLOUD_PASSKEY_RPID":        true,
 	"NEXQLOUD_VAULT_CONTROL_ADDR":  true,
 	"NEXQLOUD_VAULT_STORE_DIR":     true,
 	"NEXQLOUD_VAULT_CLIENT_CA":     true,

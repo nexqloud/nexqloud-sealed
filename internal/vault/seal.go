@@ -34,10 +34,11 @@ type AuthSpec struct {
 // SealedKeyPayload is the plaintext inside a v2 envelope: the customer's key
 // and the facts the vault must not take from the control plane.
 type SealedKeyPayload struct {
-	AccountID string   `json:"account_id"`
-	Hosts     []string `json:"hosts"`
-	Auth      AuthSpec `json:"auth"`
-	Key       string   `json:"key"`
+	AccountID string    `json:"account_id"`
+	Hosts     []string  `json:"hosts"`
+	Auth      AuthSpec  `json:"auth"`
+	Key       string    `json:"key"`
+	Passkeys  []Passkey `json:"passkeys,omitempty"`
 }
 
 // WrapSealedKey seals a structured payload into the v2 envelope.
@@ -47,6 +48,11 @@ func WrapSealedKey(pub *ecdh.PublicKey, payload SealedKeyPayload) ([]byte, error
 	}
 	if err := payload.Auth.validate(); err != nil {
 		return nil, err
+	}
+	for _, pk := range payload.Passkeys {
+		if pk.ID == "" || pk.PublicKey == "" {
+			return nil, errors.New("passkey needs id and public_key")
+		}
 	}
 	plaintext, err := json.Marshal(payload)
 	if err != nil {
