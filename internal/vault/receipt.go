@@ -2,7 +2,6 @@ package vault
 
 import (
 	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,8 +9,6 @@ import (
 
 	"github.com/google/uuid"
 
-	"nexqloud-sealed/internal/devmode"
-	"nexqloud-sealed/internal/enclave"
 	"nexqloud-sealed/internal/receipt"
 	"nexqloud-sealed/internal/tlog"
 )
@@ -29,13 +26,49 @@ type SwapReceipt struct {
 	LogIndex    string                   `json:"log_index,omitempty"`
 }
 
-func (v *Vault) signReceipt(box Box, method, targetHost, path string, status int, ruleSetHash, agentID string) (SwapReceipt, error) {
-	nonce := make([]byte, 32)
-	if _, err := rand.Read(nonce); err != nil {
+// nextSeq returns the per-account receipt number for this boot.
+func (v *Vault) nextSeq(accountID string) uint64 {
+	v.seqMu.Lock()
+	defer v.seqMu.Unlock()
+	if v.seq == nil {
+		v.seq = map[string]uint64{}
+	}
+	v.seq[accountID]++
+	return v.seq[accountID]
+}
+
+// bootAttestation returns the cached hardware report for this boot (one report
+// per boot for the signing key; every receipt reuses it).
+func (v *Vault) bootAttestation() (json.RawMessage, receipt.CertificateChain) {
+	if len(v.bootAttest) == 0 {
+		return json.RawMessage("{}"), receipt.CertificateChain{}
+	}
+	return v.bootAttest, v.bootCertChain
+}
+
+func (v *Vault) signPackage(pkg map[string]any) (SwapReceipt, error) {
+	canonical, err := receipt.Canonicalize(pkg)
+	if err != nil {
 		return SwapReceipt{}, err
 	}
-	nonceHex := hex.EncodeToString(nonce)
+	sig := ed25519.Sign(v.signPriv, canonical)
+	sigHex := hex.EncodeToString(sig)
 
+	attJSON, certChain := v.bootAttestation()
+	// Public logging is background and batched: no call waits on Rekor.
+	tlog.AppendToLogAsync(canonical, sigHex, v.signPriv)
+
+	return SwapReceipt{
+		Package:     pkg,
+		Signature:   sigHex,
+		Pubkey:      hex.EncodeToString(v.signPub),
+		Attestation: attJSON,
+		CertChain:   certChain,
+		Nonce:       hex.EncodeToString(v.bootNonce),
+	}, nil
+}
+
+func (v *Vault) signReceipt(box Box, method, targetHost, path string, status int, ruleSetHash, agentID string) (SwapReceipt, error) {
 	pkg := map[string]any{
 		"schema":              receipt.SwapSchema,
 		"receipt_id":          uuid.NewString(),
@@ -48,34 +81,46 @@ func (v *Vault) signReceipt(box Box, method, targetHost, path string, status int
 		"path":                path,
 		"status":              status,
 		"decision":            DecisionAllow,
+		"key_used":            true,
 		"rule_set_hash":       ruleSetHash,
 		"enclave_measurement": v.measurementHex,
+		"receipt_seq":         v.nextSeq(box.AccountID),
+		"boot_id":             v.bootID,
 	}
 	if agentID != "" {
 		pkg["agent_id"] = agentID
 	}
+	return v.signPackage(pkg)
+}
 
-	canonical, err := receipt.Canonicalize(pkg)
-	if err != nil {
-		return SwapReceipt{}, err
+// signDecisionReceipt signs a receipt for a decision where no key was used
+// (hold/deny/limit/stopped/blocked). Same shape as a swap receipt.
+func (v *Vault) signDecisionReceipt(accountID, keyID, service, method, targetHost, path string, status int, decision Decision, ruleSetHash, agentID, approvalID string) (SwapReceipt, error) {
+	pkg := map[string]any{
+		"schema":              receipt.SwapSchema,
+		"receipt_id":          uuid.NewString(),
+		"timestamp":           time.Now().UTC().Format(time.RFC3339),
+		"key_id":              keyID,
+		"account_id_hash":     digest(accountID),
+		"service":             service,
+		"method":              method,
+		"target_host":         targetHost,
+		"path":                path,
+		"status":              status,
+		"decision":            string(decision),
+		"key_used":            false,
+		"rule_set_hash":       ruleSetHash,
+		"enclave_measurement": v.measurementHex,
+		"receipt_seq":         v.nextSeq(accountID),
+		"boot_id":             v.bootID,
 	}
-	sig := ed25519.Sign(v.signPriv, canonical)
-	sigHex := hex.EncodeToString(sig)
-
-	attJSON, certChain, err := v.requestAttestation(nonce)
-	if err != nil {
-		return SwapReceipt{}, err
+	if agentID != "" {
+		pkg["agent_id"] = agentID
 	}
-
-	return SwapReceipt{
-		Package:     pkg,
-		Signature:   sigHex,
-		Pubkey:      hex.EncodeToString(v.signPub),
-		Attestation: attJSON,
-		CertChain:   certChain,
-		Nonce:       nonceHex,
-		LogIndex:    tlog.AppendToLog(canonical, sigHex, v.signPriv),
-	}, nil
+	if approvalID != "" {
+		pkg["approval_id"] = approvalID
+	}
+	return v.signPackage(pkg)
 }
 
 // VerifySwapReceipt checks the ed25519 signature over the JCS-canonical package.
@@ -97,22 +142,6 @@ func VerifySwapReceipt(r SwapReceipt) bool {
 	return ed25519.Verify(ed25519.PublicKey(pub), canonical, sig)
 }
 
-// requestAttestation returns the SEV-SNP report JSON and certificate chain for a
-// nonce. In dev mode there is no report, so both come back empty.
-func (v *Vault) requestAttestation(nonce []byte) (json.RawMessage, receipt.CertificateChain, error) {
-	att, err := enclave.RequestReport(v.signPub, nonce)
-	if err != nil {
-		if !devmode.Enabled() {
-			return nil, receipt.CertificateChain{}, err
-		}
-		return json.RawMessage("{}"), receipt.CertificateChain{}, nil
-	}
-	attJSON, err := receipt.MarshalAttestation(att)
-	if err != nil {
-		return nil, receipt.CertificateChain{}, err
-	}
-	return attJSON, receipt.EncodeCertificateChain(att.CertificateChain), nil
-}
 
 func digest(s string) string {
 	sum := sha256.Sum256([]byte(s))

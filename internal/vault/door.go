@@ -10,6 +10,22 @@ import (
 	"net/http"
 )
 
+// decisionReceipt signs a no-key decision receipt, sets it on the response, and
+// returns the raw JSON for the receipt ping.
+func (d *Door) decisionReceipt(w http.ResponseWriter, rec StandinRecord, service, method, path string, status int, decision Decision, ruleSetHash, approvalID string) json.RawMessage {
+	rcpt, err := d.vault.signDecisionReceipt(rec.AccountID, rec.RuleID, service, method, service, path, status, decision, ruleSetHash, rec.AgentID, approvalID)
+	if err != nil {
+		slog.Error("gate: sign decision receipt failed", "error", err)
+		return nil
+	}
+	b, err := json.Marshal(rcpt)
+	if err != nil {
+		return nil
+	}
+	w.Header().Set("X-Gate-Receipt", base64.StdEncoding.EncodeToString(b))
+	return b
+}
+
 const maxGateBodyBytes = 2 << 20
 
 // Door is the gate's entry point: it resolves the stand-in key to an account,
@@ -44,6 +60,7 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	path, err := CanonicalPath(rawPath)
 	if err != nil {
+		d.decisionReceipt(w, rec, service, r.Method, rawPath, http.StatusBadRequest, DecisionDeny, "", "")
 		writeDecision(w, http.StatusBadRequest, DecisionDeny)
 		return
 	}
@@ -59,6 +76,7 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if rec.AgentID != "" && d.vault.AgentBlocked(r.Context(), accountID, rec.AgentID) {
+		raw := d.decisionReceipt(w, rec, service, r.Method, path, http.StatusForbidden, DecisionDeny, "", "")
 		writeDecision(w, http.StatusForbidden, DecisionDeny)
 		d.vault.PushReceipt(r.Context(), ReceiptPing{
 			AccountID: accountID,
@@ -68,20 +86,25 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Path:      path,
 			Decision:  string(DecisionDeny),
 			Status:    http.StatusForbidden,
+			Receipt:   raw,
 		})
 		return
 	}
 
 	ruleYAML, err := d.vault.GetRule(r.Context(), rec.RuleID)
 	if err != nil {
-		// No (or unopenable) rule set: fail closed.
+		// No (or unopenable) rule set: fail closed, with a signed receipt.
+		raw := d.decisionReceipt(w, rec, service, r.Method, path, http.StatusForbidden, DecisionDeny, "", "")
 		writeDecision(w, http.StatusForbidden, DecisionDeny)
+		d.vault.PushReceipt(r.Context(), ReceiptPing{AccountID: accountID, AgentID: rec.AgentID, Service: service, Method: r.Method, Path: path, Decision: string(DecisionDeny), Status: http.StatusForbidden, Receipt: raw})
 		return
 	}
 	ruleSet, err := ParseRules(ruleYAML)
 	if err != nil {
 		slog.Error("gate rule parse error", "error", err)
+		raw := d.decisionReceipt(w, rec, service, r.Method, path, http.StatusForbidden, DecisionDeny, hashBytes(ruleYAML), "")
 		writeDecision(w, http.StatusForbidden, DecisionDeny)
+		d.vault.PushReceipt(r.Context(), ReceiptPing{AccountID: accountID, AgentID: rec.AgentID, Service: service, Method: r.Method, Path: path, Decision: string(DecisionDeny), RuleSetHash: hashBytes(ruleYAML), Status: http.StatusForbidden, Receipt: raw})
 		return
 	}
 	ruleSetHash := hashBytes(ruleYAML)
@@ -134,15 +157,19 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeSwapResult(w, result)
 	case DecisionHold:
 		status = http.StatusPreconditionRequired
+		rawReceipt = d.decisionReceipt(w, rec, service, r.Method, path, status, DecisionHold, ruleSetHash, approvalID)
 		writeDecisionApproval(w, status, DecisionHold, approvalID)
 	case DecisionLimit:
 		status = http.StatusTooManyRequests
+		rawReceipt = d.decisionReceipt(w, rec, service, r.Method, path, status, DecisionLimit, ruleSetHash, approvalID)
 		writeDecision(w, status, DecisionLimit)
 	case DecisionStopped:
 		status = http.StatusLocked
+		rawReceipt = d.decisionReceipt(w, rec, service, r.Method, path, status, DecisionStopped, ruleSetHash, approvalID)
 		writeDecision(w, status, DecisionStopped)
 	default:
 		status = http.StatusForbidden
+		rawReceipt = d.decisionReceipt(w, rec, service, r.Method, path, status, DecisionDeny, ruleSetHash, approvalID)
 		writeDecisionApproval(w, status, DecisionDeny, approvalID)
 	}
 	d.vault.PushReceipt(r.Context(), ReceiptPing{
@@ -207,6 +234,9 @@ func writeDecisionApproval(w http.ResponseWriter, code int, d Decision, approval
 func writeSwapResult(w http.ResponseWriter, result SwapResult) {
 	for k, v := range result.Headers {
 		w.Header().Set(k, v)
+	}
+	if result.ReceiptError != "" {
+		w.Header().Set("X-Gate-Receipt-Error", "signing-failed")
 	}
 	if receiptJSON, err := json.Marshal(result.Receipt); err == nil {
 		w.Header().Set("X-Gate-Receipt", base64.StdEncoding.EncodeToString(receiptJSON))

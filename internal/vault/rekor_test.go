@@ -7,15 +7,21 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
 )
 
 func TestSwapReceiptPublishedToRekor(t *testing.T) {
 	t.Setenv("NEXQLOUD_DEV", "1")
 
+	rekorHit := make(chan struct{}, 1)
 	rekor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusOK)
 			return
+		}
+		select {
+		case rekorHit <- struct{}{}:
+		default:
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Location", "/api/v1/log/entries/uuid-abc")
@@ -59,8 +65,13 @@ func TestSwapReceiptPublishedToRekor(t *testing.T) {
 		t.Fatalf("swap: %v", err)
 	}
 
-	if result.Receipt.LogIndex != "42" {
-		t.Fatalf("log_index = %q, want 42", result.Receipt.LogIndex)
+	select {
+	case <-rekorHit:
+	case <-time.After(3 * time.Second):
+		t.Fatal("rekor upload did not happen in the background")
+	}
+	if result.Receipt.LogIndex != "" {
+		t.Fatalf("log_index must not be filled synchronously, got %q", result.Receipt.LogIndex)
 	}
 	if result.Receipt.Package["schema"] != "sealed-gate-swap/1" {
 		t.Fatalf("schema = %v", result.Receipt.Package["schema"])

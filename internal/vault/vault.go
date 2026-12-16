@@ -33,10 +33,11 @@ type Box struct {
 
 // SwapResult is the forwarded response plus the signed receipt for the swap.
 type SwapResult struct {
-	Status  int
-	Headers map[string]string
-	Body    []byte
-	Receipt SwapReceipt
+	Status       int
+	Headers      map[string]string
+	Body         []byte
+	Receipt      SwapReceipt
+	ReceiptError string
 }
 
 // Vault is the gate's enclave half. It holds the customer-sealed keys and, on an
@@ -60,6 +61,13 @@ type Vault struct {
 
 	approvalMu    sync.Mutex
 	handoffNonces *handoffChallenges
+
+	bootNonce     []byte
+	bootAttest    json.RawMessage
+	bootCertChain receipt.CertificateChain
+	bootID        string
+	seqMu         sync.Mutex
+	seq           map[string]uint64
 }
 
 // New builds the vault, deriving its per-account seal material from the four
@@ -80,9 +88,15 @@ func New() (*Vault, error) {
 		return nil, err
 	}
 
+	bootNonce := make([]byte, 32)
+	if _, err := rand.Read(bootNonce); err != nil {
+		return nil, err
+	}
 	var measurement []byte
+	bootAttest := json.RawMessage("{}")
+	var bootCertChain receipt.CertificateChain
 	if !devmode.Enabled() {
-		att, err := enclave.RequestReport(signPub, make([]byte, 32))
+		att, err := enclave.RequestReport(signPub, bootNonce)
 		if err != nil {
 			return nil, fmt.Errorf("attest bind measurement: %w", err)
 		}
@@ -90,6 +104,10 @@ func New() (*Vault, error) {
 			return nil, fmt.Errorf("attest bind measurement missing")
 		}
 		measurement = att.Report.Measurement
+		if attJSON, merr := receipt.MarshalAttestation(att); merr == nil {
+			bootAttest = attJSON
+			bootCertChain = receipt.EncodeCertificateChain(att.CertificateChain)
+		}
 	}
 	attestBind := material.AttestBindFromMeasurement(measurement)
 	chipWrapKey, err := deriveSeedWrapKey(chip, attestBind)
@@ -114,12 +132,21 @@ func New() (*Vault, error) {
 		measurementHex = hex.EncodeToString(measurement)
 	}
 
+	bootID := make([]byte, 8)
+	if _, err := rand.Read(bootID); err != nil {
+		return nil, err
+	}
 	return &Vault{
 		signPriv:       signPriv,
 		signPub:        signPub,
 		sealPriv:       sealPriv,
 		chipWrapKey:    chipWrapKey,
 		measurementHex: measurementHex,
+		bootNonce:      bootNonce,
+		bootAttest:     bootAttest,
+		bootCertChain:  bootCertChain,
+		bootID:         hex.EncodeToString(bootID),
+		seq:            map[string]uint64{},
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 			// A provider redirect must never carry the injected key to another
@@ -361,7 +388,9 @@ func (v *Vault) Swap(ctx context.Context, accountID, service, method, targetHost
 
 	rcpt, err := v.signReceipt(box, method, targetHost, path, resp.StatusCode, ruleSetHash, agent)
 	if err != nil {
-		return SwapResult{}, err
+		// The upstream call already happened: return its answer and flag the
+		// missing receipt instead of a 502 that invites a duplicate charge.
+		return SwapResult{Status: resp.StatusCode, Headers: respHeaders, Body: respBody, ReceiptError: err.Error()}, nil
 	}
 
 	return SwapResult{Status: resp.StatusCode, Headers: respHeaders, Body: respBody, Receipt: rcpt}, nil
