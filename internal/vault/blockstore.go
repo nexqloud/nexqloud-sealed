@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"os"
 	"sync"
 )
@@ -41,11 +42,12 @@ func newBlockStore(path string) (*blockStore, error) {
 }
 
 func (s *blockStore) replay() error {
-	info, err := s.f.Stat()
+	// Block devices report size 0 from Stat; seek to the end works for both
+	// raw devices and regular files.
+	size, err := s.f.Seek(0, io.SeekEnd)
 	if err != nil {
 		return err
 	}
-	size := info.Size()
 	var off int64
 	hdr := make([]byte, blockHeader)
 	for off+blockHeader <= size {
