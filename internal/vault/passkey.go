@@ -378,9 +378,10 @@ func (v *Vault) verifyAssertion(accountID string, expectedChallenge []byte, a As
 	}
 	clientHash := sha256.Sum256(clientDataRaw)
 	toVerify := append(append([]byte{}, authData...), clientHash[:]...)
+	signedHash := sha256.Sum256(toVerify)
 	switch key := pub.(type) {
 	case *ecdsa.PublicKey:
-		if !ecdsa.VerifyASN1(key, toVerify, sig) {
+		if !ecdsa.VerifyASN1(key, signedHash[:], sig) {
 			return errors.New("vault: passkey signature invalid")
 		}
 	case ed25519.PublicKey:

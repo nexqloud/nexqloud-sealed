@@ -62,7 +62,8 @@ func (p *testPasskey) assert(t *testing.T, challenge []byte) Assertion {
 	})
 	sum := sha256.Sum256(cd)
 	signed := append(append([]byte{}, auth...), sum[:]...)
-	sig, err := ecdsa.SignASN1(rand.Reader, p.key, signed)
+	digest := sha256.Sum256(signed)
+	sig, err := ecdsa.SignASN1(rand.Reader, p.key, digest[:])
 	if err != nil {
 		t.Fatal(err)
 	}
