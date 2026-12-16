@@ -25,6 +25,13 @@ if ! ip link show "$TAP" >/dev/null 2>&1; then
 fi
 
 APPEND="$(tr -d '\n' < "$D/kernel-cmdline.txt")"
+STATE_ARGS=()
+if [[ -f "$D/state.disk" ]]; then
+  STATE_ARGS=(
+    -drive "file=$D/state.disk,if=none,format=raw,id=nqstate"
+    -device "virtio-blk-pci,drive=nqstate,serial=nexqloud-state"
+  )
+fi
 NET_DEV_SPEC="virtio-net-pci,netdev=net0"
 if [[ -n "$MAC" ]]; then NET_DEV_SPEC="virtio-net-pci,netdev=net0,mac=$MAC"; fi
 
@@ -37,6 +44,7 @@ exec "$QEMU" \
   -append "$APPEND" \
   -drive "file=$D/env.disk,if=none,format=raw,readonly=on,id=nqenv" \
   -device virtio-blk-pci,drive=nqenv,serial=nexqloud-env \
+  "${STATE_ARGS[@]}" \
   -netdev "tap,id=net0,ifname=$TAP,script=no,downscript=no" \
   -device "$NET_DEV_SPEC" \
   -display none -serial "file:$SERIAL_LOG" -vga none --no-reboot

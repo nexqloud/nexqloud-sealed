@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -88,9 +89,12 @@ func (s *fileStore) Put(_ context.Context, key string, value []byte) error {
 	return os.WriteFile(s.path(key), value, 0o600)
 }
 
-// openStore picks the store: a directory (NEXQLOUD_VAULT_STORE_DIR) for
-// ciphertext-on-disk, otherwise memory.
+// openStore picks the store: the measured state disk (NEXQLOUD_STATE_DEV) in the
+// deployed guest, else a directory (NEXQLOUD_VAULT_STORE_DIR), else memory.
 func openStore() (Store, error) {
+	if dev := strings.TrimSpace(os.Getenv("NEXQLOUD_STATE_DEV")); dev != "" {
+		return newBlockStore(dev)
+	}
 	if dir := os.Getenv("NEXQLOUD_VAULT_STORE_DIR"); dir != "" {
 		return newFileStore(dir)
 	}
