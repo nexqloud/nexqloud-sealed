@@ -123,7 +123,14 @@ func New() (*Vault, error) {
 		chip:           chip,
 		attestBind:     attestBind,
 		measurementHex: measurementHex,
-		httpClient:     &http.Client{Timeout: 30 * time.Second},
+		httpClient: &http.Client{
+			Timeout: 30 * time.Second,
+			// A provider redirect must never carry the injected key to another
+			// host: return the 3xx to the caller instead of following it.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		ingestClient:   &http.Client{Timeout: 8 * time.Second},
 		store:          store,
 	}, nil
@@ -217,7 +224,11 @@ func (v *Vault) Swap(ctx context.Context, accountID, service, method, targetHost
 	}
 	defer state.Zeroize(realKey)
 
-	req, err := http.NewRequestWithContext(ctx, method, "https://"+targetHost+path, bytes.NewReader(body))
+	upstreamURL, err := buildUpstreamURL(targetHost, path)
+	if err != nil {
+		return SwapResult{}, fmt.Errorf("vault: unsafe upstream target: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, upstreamURL, bytes.NewReader(body))
 	if err != nil {
 		return SwapResult{}, err
 	}
@@ -226,7 +237,13 @@ func (v *Vault) Swap(ctx context.Context, accountID, service, method, targetHost
 	}
 	req.Header.Set("Authorization", "Bearer "+string(realKey))
 
-	resp, err := v.httpClient.Do(req)
+	// Never follow a provider redirect with the injected key: return the 3xx
+	// answer to the caller instead.
+	client := *v.httpClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return SwapResult{}, err
 	}

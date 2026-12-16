@@ -79,3 +79,16 @@ OCI digest into Rekor.
 | `stage` | staging | `:stage` | `:sha-<commit>` |
 | `main` | production | `:latest` | `:sha-<commit>` |
 | `v*` tags | production | `:latest` + semver | `:sha-<commit>` |
+
+## Control endpoints are protected
+
+The gate's control endpoints (`/v1/*` and the legacy `/gate` door) require a
+shared secret in the `X-Control-Token` header (or `Authorization: Bearer`):
+
+- `NEXQLOUD_CONTROL_TOKEN` — the secret; when unset the endpoints refuse with 503.
+- `NEXQLOUD_VAULT_CONTROL_ADDR` — optional second listen address for the control
+  routes. Set it to the internal/overlay address so the edge never routes the
+  control endpoints; leave it empty to keep them on the main listener (still
+  token-protected).
+
+The control plane sends the same value from `GATE_TOKEN`.

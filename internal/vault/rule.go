@@ -1,7 +1,6 @@
 package vault
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -66,6 +65,13 @@ func ParseRules(data []byte) (RuleSet, error) {
 		if !r.Decision.valid() {
 			return RuleSet{}, fmt.Errorf("rule %d: unknown decision %q", i, r.Decision)
 		}
+		if r.Path != "" {
+			canonical, err := CanonicalPath(r.Path)
+			if err != nil {
+				return RuleSet{}, fmt.Errorf("rule %d: invalid path: %w", i, err)
+			}
+			rs.Rules[i].Path = canonical
+		}
 	}
 	return rs, nil
 }
@@ -92,7 +98,13 @@ func (r Rule) matches(call Call) bool {
 		return false
 	}
 	if r.Field != "" {
-		if r.GT == nil || !bodyGreaterThan(call.Body, r.Field, *r.GT) {
+		value, ok := bodyField(call.Body, call.Headers, r.Field)
+		if !ok || r.GT == nil {
+			// The field cannot be read: a restrictive rule applies (fail
+			// closed toward its decision), an allow rule does not match.
+			return r.Decision != DecisionAllow
+		}
+		if value <= *r.GT {
 			return false
 		}
 	}
@@ -108,15 +120,3 @@ func containsString(list []string, s string) bool {
 	return false
 }
 
-func bodyGreaterThan(body []byte, field string, threshold float64) bool {
-	var m map[string]any
-	if err := json.Unmarshal(body, &m); err != nil {
-		return false
-	}
-	v, ok := m[field]
-	if !ok {
-		return false
-	}
-	n, ok := v.(float64)
-	return ok && n > threshold
-}

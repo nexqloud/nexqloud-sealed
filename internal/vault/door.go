@@ -10,6 +10,8 @@ import (
 	"net/http"
 )
 
+const maxGateBodyBytes = 2 << 20
+
 // Door is the gate's entry point: it resolves the stand-in key to an account,
 // loads and decrypts the account's rule set, evaluates the call, and on allow
 // swaps in-process and forwards. It runs entirely inside the TEE.
@@ -36,14 +38,23 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"X-Gate-Host header required"}`, http.StatusBadRequest)
 		return
 	}
-	path := r.Header.Get("X-Gate-Path")
-	if path == "" {
-		path = "/"
+	rawPath := r.Header.Get("X-Gate-Path")
+	if rawPath == "" {
+		rawPath = "/"
+	}
+	path, err := CanonicalPath(rawPath)
+	if err != nil {
+		writeDecision(w, http.StatusBadRequest, DecisionDeny)
+		return
 	}
 
-	body, err := io.ReadAll(r.Body)
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxGateBodyBytes+1))
 	if err != nil {
 		http.Error(w, `{"error":"bad request"}`, http.StatusBadRequest)
+		return
+	}
+	if len(body) > maxGateBodyBytes {
+		http.Error(w, `{"error":"request body too large"}`, http.StatusRequestEntityTooLarge)
 		return
 	}
 

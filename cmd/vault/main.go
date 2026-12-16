@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -36,17 +37,33 @@ func main() {
 		_ = os.Setenv("NEXQLOUD_DEV", "1")
 	}
 
-	mux := http.NewServeMux()
 	srv := &server{}
-	mux.HandleFunc("/health", srv.handleHealth)
-	mux.HandleFunc("/attest", srv.handleAttest)
-	mux.HandleFunc("/v1/keys", srv.requireReady(srv.handleKeys))
-	mux.HandleFunc("/v1/rules", srv.requireReady(srv.handleRules))
-	mux.HandleFunc("/v1/standins", srv.requireReady(srv.handleStandins))
-	mux.HandleFunc("/v1/agents/blocked", srv.requireReady(srv.handleAgentBlocked))
-	mux.HandleFunc("/v1/approvals", srv.requireReady(srv.handleApprovals))
-	mux.HandleFunc("/v1/approvals/decide", srv.requireReady(srv.handleApprovalDecide))
-	mux.Handle("/gate", srv.requireReady(srv.handleGate))
+	publicMux := http.NewServeMux()
+	publicMux.HandleFunc("/health", srv.handleHealth)
+	publicMux.HandleFunc("/attest", srv.handleAttest)
+
+	controlMux := http.NewServeMux()
+	controlMux.HandleFunc("/v1/keys", srv.requireReady(requireControlToken(srv.handleKeys)))
+	controlMux.HandleFunc("/v1/rules", srv.requireReady(requireControlToken(srv.handleRules)))
+	controlMux.HandleFunc("/v1/standins", srv.requireReady(requireControlToken(srv.handleStandins)))
+	controlMux.HandleFunc("/v1/agents/blocked", srv.requireReady(requireControlToken(srv.handleAgentBlocked)))
+	controlMux.HandleFunc("/v1/approvals", srv.requireReady(requireControlToken(srv.handleApprovals)))
+	controlMux.HandleFunc("/v1/approvals/decide", srv.requireReady(requireControlToken(srv.handleApprovalDecide)))
+	controlMux.Handle("/gate", srv.requireReady(requireControlToken(srv.handleGate)))
+
+	mainMux := publicMux
+	controlAddr := strings.TrimSpace(os.Getenv("NEXQLOUD_VAULT_CONTROL_ADDR"))
+	if controlAddr == "" {
+		// Single listener: control routes stay on the main mux but always
+		// require the control token.
+		mainMux = mergeMux(publicMux, controlMux)
+	} else {
+		go func() {
+			s := &http.Server{Addr: controlAddr, Handler: controlMux}
+			log.Printf("sealed-vault control listening on %s (internal only)", controlAddr)
+			log.Fatal(s.ListenAndServe())
+		}()
+	}
 
 	tlsConfig, _, err := loadTLSConfig()
 	if err != nil {
@@ -54,7 +71,7 @@ func main() {
 	}
 
 	go func() {
-		s := &http.Server{Addr: *addr, Handler: mux, TLSConfig: tlsConfig}
+		s := &http.Server{Addr: *addr, Handler: mainMux, TLSConfig: tlsConfig}
 		log.Printf("sealed-vault listening on %s (tls=%v)", *addr, tlsConfig != nil)
 		if tlsConfig != nil {
 			log.Fatal(s.ListenAndServeTLS("", ""))
@@ -119,6 +136,41 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// requireControlToken guards every control-plane endpoint
+// (/v1/* and the legacy /gate door): the caller must present the shared secret
+// in X-Control-Token. With no token configured the endpoint refuses (fail closed).
+func requireControlToken(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		want := strings.TrimSpace(os.Getenv("NEXQLOUD_CONTROL_TOKEN"))
+		if want == "" {
+			http.Error(w, "control token not configured", http.StatusServiceUnavailable)
+			return
+		}
+		got := strings.TrimSpace(r.Header.Get("X-Control-Token"))
+		if got == "" {
+			got = strings.TrimPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ")
+		}
+		if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
+	}
+}
+
+// mergeMux serves public routes plus control routes on one listener.
+func mergeMux(public, control *http.ServeMux) *http.ServeMux {
+	out := http.NewServeMux()
+	out.Handle("/", public)
+	for _, path := range []string{"/v1/keys", "/v1/rules", "/v1/standins", "/v1/agents/blocked", "/v1/approvals", "/v1/approvals/decide", "/gate"} {
+		p := path
+		out.HandleFunc(p, func(w http.ResponseWriter, r *http.Request) {
+			control.ServeHTTP(w, r)
+		})
+	}
+	return out
 }
 
 // loadTLSConfig turns on HTTPS (and, with a client CA, mTLS) for the vault. No
