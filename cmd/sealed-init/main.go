@@ -57,21 +57,28 @@ func main() {
 	disableIPv6()
 	_ = os.Setenv("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
 
-	shim := "/sealed-shim"
-	if _, err := os.Stat(shim); err != nil {
-		log("SEALED_NO_SHIM " + err.Error() + " — idling")
+	// Two measured programs can live in the initrd: the vault (gate) and the
+	// sealed shim (AI). The vault takes precedence when present and never gets
+	// --dev: its production build has dev mode compiled out.
+	prog := "/sealed-shim"
+	args := []string{prog, "--addr", ":8080"}
+	if _, err := os.Stat("/sealed-vault"); err == nil {
+		prog = "/sealed-vault"
+		addr := strings.TrimSpace(os.Getenv("NEXQLOUD_VAULT_ADDR"))
+		if addr == "" {
+			addr = ":18080"
+		}
+		args = []string{prog, "--addr", addr}
+	}
+	if _, err := os.Stat(prog); err != nil {
+		log("SEALED_NO_PROGRAM " + err.Error() + " — idling")
 		for {
 			time.Sleep(time.Hour)
 		}
 	}
 
-	args := []string{shim, "--addr", ":8080"}
-	if os.Getenv("NEXQLOUD_DEV") == "1" {
-		args = append(args, "--dev")
-	}
-
 	log("SEALED_EXEC " + strings.Join(args, " "))
-	err := syscall.Exec(shim, args, os.Environ())
+	err := syscall.Exec(prog, args, os.Environ())
 	log("SEALED_EXEC_FAIL " + err.Error())
 	for {
 		time.Sleep(time.Hour)

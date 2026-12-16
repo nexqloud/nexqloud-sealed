@@ -34,8 +34,14 @@ func main() {
 	addr := flag.String("addr", envOr("NEXQLOUD_VAULT_ADDR", defaultAddr), "listen address")
 	flag.Parse()
 
+	if *dev && devmode.CompiledOut() {
+		log.Fatal("dev mode is compiled out of this build")
+	}
 	if *dev {
 		_ = os.Setenv("NEXQLOUD_DEV", "1")
+	}
+	if err := validateHostSettings(os.Environ()); err != nil {
+		log.Fatalf("host settings refused: %v", err)
 	}
 
 	srv := &server{}

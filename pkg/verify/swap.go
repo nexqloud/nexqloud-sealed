@@ -70,6 +70,7 @@ func verifySwapReceipt(wrapper ReceiptFile, opts VerifyOpts) ReceiptResult {
 		checkKeyBinding(att, wrapper.CertChain, publicKey, nonce),
 		checkSwapFields(wrapper.Package),
 		checkSwapMeasurement(wrapper.Package, att),
+		checkCodeLegit(wrapper.Package, att, opts),
 	)
 
 	result.OverallOK = true
