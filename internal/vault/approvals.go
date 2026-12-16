@@ -59,14 +59,19 @@ func RequestFingerprint(accountID, service, method, path string, body []byte) st
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func (v *Vault) loadApprovalIDs(ctx context.Context, account string) []string {
+func (v *Vault) loadApprovalIDs(ctx context.Context, account string) ([]string, error) {
 	raw, err := v.store.Get(ctx, approvalsIndexKey(account))
 	if err != nil {
-		return nil
+		if errors.Is(err, ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	var ids []string
-	_ = json.Unmarshal(raw, &ids)
-	return ids
+	if err := json.Unmarshal(raw, &ids); err != nil {
+		return nil, errors.New("vault: approvals index is corrupt")
+	}
+	return ids, nil
 }
 
 func (v *Vault) saveApprovalIDs(ctx context.Context, account string, ids []string) error {
@@ -116,7 +121,10 @@ func (v *Vault) ResolveHold(ctx context.Context, accountID, ruleID, service, met
 	v.approvalMu.Lock()
 	defer v.approvalMu.Unlock()
 
-	ids := v.loadApprovalIDs(ctx, accountID)
+	ids, err := v.loadApprovalIDs(ctx, accountID)
+	if err != nil {
+		return "", Approval{}, err
+	}
 	for i := len(ids) - 1; i >= 0; i-- {
 		ap, err := v.loadApproval(ctx, accountID, ids[i])
 		if err != nil || ap.RequestHash != fp {
@@ -176,7 +184,10 @@ func (v *Vault) ListApprovals(ctx context.Context, accountID string) ([]Approval
 	v.approvalMu.Lock()
 	defer v.approvalMu.Unlock()
 
-	ids := v.loadApprovalIDs(ctx, accountID)
+	ids, err := v.loadApprovalIDs(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
 	now := time.Now().UTC()
 	out := make([]Approval, 0, len(ids))
 	for i := len(ids) - 1; i >= 0; i-- {
@@ -201,8 +212,12 @@ func (v *Vault) DecideApproval(ctx context.Context, accountID, id, decision, dec
 	v.approvalMu.Lock()
 	defer v.approvalMu.Unlock()
 
+	ids, ierr := v.loadApprovalIDs(ctx, accountID)
+	if ierr != nil {
+		return Approval{}, ierr
+	}
 	found := false
-	for _, aid := range v.loadApprovalIDs(ctx, accountID) {
+	for _, aid := range ids {
 		if aid == id {
 			found = true
 			break

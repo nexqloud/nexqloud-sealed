@@ -72,6 +72,7 @@ type Vault struct {
 	strictEnvelope bool
 
 	approvalMu    sync.Mutex
+	actionMu      sync.Mutex
 	handoffNonces *handoffChallenges
 
 	bootNonce     []byte
@@ -679,8 +680,18 @@ func (v *Vault) SetPausedRule(ctx context.Context, ruleID string, rule []byte) e
 func pauseMarkerKey(ruleID string) string { return "pausemarker:" + ruleID }
 
 func (v *Vault) rulePaused(ruleID string) bool {
-	raw, err := v.store.Get(contextBg(), pauseMarkerKey(ruleID))
-	return err == nil && string(raw) == "1"
+	key := pauseMarkerKey(ruleID)
+	raw, err := v.store.Get(contextBg(), key)
+	if err != nil {
+		if secured, ok := v.store.(*secureStore); ok && secured.HasRecord(key) {
+			return true // damaged pause marker: fail closed to paused
+		}
+		if errors.Is(err, ErrNotFound) {
+			return false
+		}
+		return true
+	}
+	return string(raw) != "0"
 }
 
 func rulesAreRestrictive(ruleYAML []byte) bool {
@@ -836,8 +847,18 @@ func (v *Vault) AgentBlocked(ctx context.Context, accountID, agentID string) boo
 	if accountID == "" || agentID == "" {
 		return false
 	}
-	raw, err := v.store.Get(ctx, blockedKey(accountID, agentID))
-	return err == nil && string(raw) == "1"
+	key := blockedKey(accountID, agentID)
+	raw, err := v.store.Get(ctx, key)
+	if err != nil {
+		if secured, ok := v.store.(*secureStore); ok && secured.HasRecord(key) {
+			return true // deleted/damaged under the manifest: fail closed
+		}
+		if errors.Is(err, ErrNotFound) {
+			return false // never blocked
+		}
+		return true // any other read error: fail closed
+	}
+	return string(raw) != "0"
 }
 
 func newID(prefix string) (string, error) {

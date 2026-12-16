@@ -54,6 +54,7 @@ func main() {
 	controlMux.HandleFunc("/v1/rules", srv.requireReady(requireControlToken(srv.handleRules)))
 	controlMux.HandleFunc("/v1/standins", srv.requireReady(requireControlToken(srv.handleStandins)))
 	controlMux.HandleFunc("/v1/agents/blocked", srv.requireReady(requireControlToken(srv.handleAgentBlocked)))
+	controlMux.HandleFunc("/v1/action-challenge", srv.requireReady(requireControlToken(srv.handleActionChallenge)))
 	controlMux.HandleFunc("/v1/approvals", srv.requireReady(requireControlToken(srv.handleApprovals)))
 	controlMux.HandleFunc("/v1/approvals/decide", srv.requireReady(requireControlToken(srv.handleApprovalDecide)))
 	controlMux.Handle("/gate", srv.requireReady(requireControlToken(srv.handleGate)))
@@ -179,7 +180,7 @@ func requireControlToken(next http.HandlerFunc) http.HandlerFunc {
 func mergeMux(public, control *http.ServeMux) *http.ServeMux {
 	out := http.NewServeMux()
 	out.Handle("/", public)
-	for _, path := range []string{"/v1/keys", "/v1/rules", "/v1/standins", "/v1/agents/blocked", "/v1/approvals", "/v1/approvals/decide", "/v1/chipsecrets", "/v1/tls/cert", "/v1/passkeys", "/v1/passkeys/reset", "/v1/handoff/challenge", "/v1/handoff/claim", "/v1/handoff/pull", "/v1/handoff/unfreeze", "/gate"} {
+	for _, path := range []string{"/v1/keys", "/v1/rules", "/v1/standins", "/v1/agents/blocked", "/v1/action-challenge", "/v1/approvals", "/v1/approvals/decide", "/v1/chipsecrets", "/v1/tls/cert", "/v1/passkeys", "/v1/passkeys/reset", "/v1/handoff/challenge", "/v1/handoff/claim", "/v1/handoff/pull", "/v1/handoff/unfreeze", "/gate"} {
 		p := path
 		out.HandleFunc(p, func(w http.ResponseWriter, r *http.Request) {
 			control.ServeHTTP(w, r)
@@ -262,6 +263,56 @@ func (s *server) handleChipSecrets(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// POST /v1/action-challenge {account_id, action, ...payload} issues a one-time
+// challenge for unblocking an agent or adding a passkey.
+func (s *server) handleActionChallenge(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		AccountID string         `json:"account_id"`
+		Action    string         `json:"action"`
+		AgentID   string         `json:"agent_id"`
+		Blocked   bool           `json:"blocked"`
+		Passkey   *vault.Passkey `json:"passkey"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.AccountID == "" || req.Action == "" {
+		http.Error(w, "account_id and action are required", http.StatusBadRequest)
+		return
+	}
+	var fields map[string]any
+	switch req.Action {
+	case "agent_blocked":
+		if req.AgentID == "" {
+			http.Error(w, "agent_id is required", http.StatusBadRequest)
+			return
+		}
+		fields = map[string]any{"account_id": req.AccountID, "agent_id": req.AgentID, "blocked": req.Blocked}
+	case "passkey_add":
+		if req.Passkey == nil || req.Passkey.ID == "" || req.Passkey.PublicKey == "" {
+			http.Error(w, "passkey is required", http.StatusBadRequest)
+			return
+		}
+		fields = map[string]any{
+			"account_id": req.AccountID,
+			"passkey": map[string]any{
+				"id": req.Passkey.ID, "public_key": req.Passkey.PublicKey, "sign_count": req.Passkey.SignCount,
+			},
+		}
+	default:
+		http.Error(w, "unsupported action", http.StatusBadRequest)
+		return
+	}
+	nonce, challenge, err := s.vault.IssueActionChallenge(req.AccountID, req.Action, fields)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{"nonce": nonce, "challenge": challenge})
+}
+
 // POST /v1/passkeys {account_id, passkey, assertion} adds/replaces a passkey
 // (needs an assertion from an existing passkey; the first ones come sealed in
 // the first envelope).
@@ -298,6 +349,7 @@ func (s *server) handlePasskeys(w http.ResponseWriter, r *http.Request) {
 		AccountID          string          `json:"account_id"`
 		Passkey            vault.Passkey   `json:"passkey"`
 		Assertion          vault.Assertion `json:"assertion"`
+		Nonce              string          `json:"nonce"`
 		RecoveryCodeHash   string          `json:"recovery_code_hash"`
 		NewRecoveryHash    string          `json:"new_recovery_code_hash"`
 		NewPasskeys        []vault.Passkey `json:"new_passkeys"`
@@ -319,7 +371,7 @@ func (s *server) handlePasskeys(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if err := s.vault.AddPasskey(req.AccountID, req.Passkey, req.Assertion); err != nil {
+	if err := s.vault.AddPasskeyOneShot(r.Context(), req.AccountID, req.Passkey, req.Nonce, req.Assertion); err != nil {
 		log.Printf("add passkey refused: %v", err)
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return
@@ -647,6 +699,7 @@ func (s *server) handleAgentBlocked(w http.ResponseWriter, r *http.Request) {
 		AgentID   string          `json:"agent_id"`
 		Blocked   bool            `json:"blocked"`
 		Assertion vault.Assertion `json:"assertion"`
+		Nonce     string          `json:"nonce"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
@@ -657,7 +710,7 @@ func (s *server) handleAgentBlocked(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !req.Blocked && s.vault.HasPasskeys(req.AccountID) {
-		if err := s.vault.VerifyAgentBlocked(req.AccountID, req.AgentID, req.Blocked, req.Assertion); err != nil {
+		if err := s.vault.VerifyAgentBlockedOneShot(r.Context(), req.AccountID, req.AgentID, req.Blocked, req.Nonce, req.Assertion); err != nil {
 			http.Error(w, err.Error(), http.StatusForbidden)
 			return
 		}

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -490,5 +491,86 @@ func TestHandoffReleaseComparison(t *testing.T) {
 	}
 	if err := try("measurement=dev\nrelease=5\n"); err != nil {
 		t.Fatalf("same release same measurement: %v", err)
+	}
+}
+
+
+func TestOneShotUnblockAndPasskeyAdd(t *testing.T) {
+	v, p1, _, _ := setupPasskeyAccount(t)
+	// Unblock requires the issued challenge and the nonce is single-use.
+	fields := map[string]any{"account_id": "acct1", "agent_id": "agent-1", "blocked": false}
+	nonce, chHex, err := v.IssueActionChallenge("acct1", "agent_blocked", fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, _ := hex.DecodeString(chHex)
+	a := assertWithCount(t, p1, ch, 0)
+	if err := v.VerifyAgentBlockedOneShot(context.Background(), "acct1", "agent-1", false, nonce, a); err != nil {
+		t.Fatalf("fresh unblock challenge: %v", err)
+	}
+	if err := v.VerifyAgentBlockedOneShot(context.Background(), "acct1", "agent-1", false, nonce, a); err == nil {
+		t.Fatal("same unblock nonce must be single-use")
+	}
+	// A challenge for one agent cannot be used for another payload.
+	fields2 := map[string]any{"account_id": "acct1", "agent_id": "agent-2", "blocked": false}
+	n2, ch2Hex, _ := v.IssueActionChallenge("acct1", "agent_blocked", fields2)
+	_ = n2
+	ch2, _ := hex.DecodeString(ch2Hex)
+	if err := v.VerifyAgentBlockedOneShot(context.Background(), "acct1", "agent-1", false, n2, assertWithCount(t, p1, ch2, 1)); err == nil {
+		t.Fatal("challenge bound to agent-2 must not verify agent-1")
+	}
+	// Passkey add uses a one-time challenge too.
+	fresh := newTestPasskey(t, "extra")
+	pkFields := map[string]any{
+		"account_id": "acct1",
+		"passkey":    map[string]any{"id": fresh.pk.ID, "public_key": fresh.pk.PublicKey, "sign_count": uint32(0)},
+	}
+	pn, pchHex, err := v.IssueActionChallenge("acct1", "passkey_add", pkFields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pch, _ := hex.DecodeString(pchHex)
+	pa := assertWithCount(t, p1, pch, 2)
+	if err := v.AddPasskeyOneShot(context.Background(), "acct1", fresh.pk, pn, pa); err != nil {
+		t.Fatalf("passkey add with challenge: %v", err)
+	}
+	if err := v.AddPasskeyOneShot(context.Background(), "acct1", fresh.pk, pn, pa); err == nil {
+		t.Fatal("replayed passkey add nonce must be refused")
+	}
+	list, _ := v.ListPasskeys("acct1")
+	if len(list) < 3 {
+		t.Fatalf("passkey not added; have %d", len(list))
+	}
+}
+
+func TestDamagedBlockedAndPauseRecordsFailClosed(t *testing.T) {
+	v, _, _, keyID := setupPasskeyAccount(t)
+	ctx := context.Background()
+	if err := v.SetAgentBlocked(ctx, "acct1", "agent-1", false); err != nil {
+		t.Fatal(err)
+	}
+	// Damage the blocked record: must read as blocked.
+	sec := v.store.(*secureStore)
+	base := sec.base.(*memStore)
+	raw, _ := base.Get(ctx, blockedKey("acct1", "agent-1"))
+	raw[len(raw)-1] ^= 0xff
+	_ = base.Put(ctx, blockedKey("acct1", "agent-1"), raw)
+	if !v.AgentBlocked(ctx, "acct1", "agent-1") {
+		t.Fatal("damaged blocked record must fail closed to blocked")
+	}
+	// Never-blocked agent is not blocked.
+	if v.AgentBlocked(ctx, "acct1", "agent-never") {
+		t.Fatal("absent blocked record must mean not blocked")
+	}
+	// Pause marker damaged: must read as paused (resume needs a new signed version).
+	if err := v.SetPausedRule(ctx, keyID, []byte("rules:\n  - service: \"*\"\n    decision: deny\n")); err != nil {
+		t.Fatal(err)
+	}
+	mk := pauseMarkerKey(keyID)
+	mraw, _ := base.Get(ctx, mk)
+	mraw[len(mraw)-1] ^= 0xff
+	_ = base.Put(ctx, mk, mraw)
+	if !v.rulePaused(keyID) {
+		t.Fatal("damaged pause marker must fail closed to paused")
 	}
 }

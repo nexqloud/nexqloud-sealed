@@ -1,9 +1,11 @@
 package vault
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
@@ -392,6 +394,142 @@ func approvalChallenge(accountID, approvalID, decision string) ([]byte, error) {
 		ApprovalID string `json:"approval_id"`
 		Decision   string `json:"decision"`
 	}{"approval", accountID, approvalID, decision})
+}
+
+type actionChallengeRecord struct {
+	Action      string `json:"action"`
+	AccountID   string `json:"account_id"`
+	PayloadHash string `json:"payload_hash"`
+	Challenge   string `json:"challenge"`
+	ExpiresAt   int64  `json:"expires_at"`
+	Used        bool   `json:"used"`
+}
+
+func actionChallengeKey(nonce string) string { return "actionchallenge:" + nonce }
+
+func (v *Vault) actionChallengePayload(action string, fields map[string]any) []byte {
+	m := map[string]any{"action": action}
+	for k, val := range fields {
+		m[k] = val
+	}
+	b, _ := json.Marshal(m)
+	return b
+}
+
+// IssueActionChallenge returns a one-time challenge bound to the action payload
+// (e.g. unblocking this agent, adding this passkey). The client signs the
+// challenge bytes; the nonce is single-use and short-lived.
+func (v *Vault) IssueActionChallenge(accountID, action string, fields map[string]any) (nonce, challengeHex string, err error) {
+	if accountID == "" {
+		return "", "", errors.New("vault: account id required")
+	}
+	nb := make([]byte, 24)
+	cb := make([]byte, 32)
+	if _, err := rand.Read(nb); err != nil {
+		return "", "", err
+	}
+	if _, err := rand.Read(cb); err != nil {
+		return "", "", err
+	}
+	nonce = hex.EncodeToString(nb)
+	challengeHex = hex.EncodeToString(cb)
+	payload := v.actionChallengePayload(action, fields)
+	sum := sha256.Sum256(payload)
+	rec := actionChallengeRecord{
+		Action: action, AccountID: accountID, PayloadHash: hex.EncodeToString(sum[:]),
+		Challenge: challengeHex, ExpiresAt: time.Now().Add(5 * time.Minute).UnixNano(),
+	}
+	raw, _ := json.Marshal(rec)
+	if err := v.store.Put(contextBg(), actionChallengeKey(nonce), raw); err != nil {
+		return "", "", err
+	}
+	return nonce, challengeHex, nil
+}
+
+func (v *Vault) consumeActionChallenge(accountID, action string, fields map[string]any, nonce string) ([]byte, error) {
+	if nonce == "" {
+		return nil, errors.New("vault: action challenge nonce required")
+	}
+	v.actionMu.Lock()
+	defer v.actionMu.Unlock()
+	key := actionChallengeKey(nonce)
+	raw, err := v.store.Get(contextBg(), key)
+	if err != nil {
+		return nil, errors.New("vault: unknown or expired action challenge")
+	}
+	var rec actionChallengeRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return nil, errors.New("vault: invalid action challenge")
+	}
+	if rec.Used || time.Now().UnixNano() > rec.ExpiresAt || rec.Action != action || rec.AccountID != accountID {
+		return nil, errors.New("vault: action challenge is not valid for this action")
+	}
+	sum := sha256.Sum256(v.actionChallengePayload(action, fields))
+	if hex.EncodeToString(sum[:]) != rec.PayloadHash {
+		return nil, errors.New("vault: action challenge does not match this request")
+	}
+	rec.Used = true
+	updated, _ := json.Marshal(rec)
+	if err := v.store.Put(contextBg(), key, updated); err != nil {
+		return nil, err
+	}
+	ch, err := hex.DecodeString(rec.Challenge)
+	if err != nil || len(ch) != 32 {
+		return nil, errors.New("vault: invalid action challenge encoding")
+	}
+	return ch, nil
+}
+
+// VerifyAgentBlockedOneShot verifies a one-time unblock challenge.
+func (v *Vault) VerifyAgentBlockedOneShot(ctx context.Context, accountID, agentID string, blocked bool, nonce string, assertion Assertion) error {
+	fields := map[string]any{"account_id": accountID, "agent_id": agentID, "blocked": blocked}
+	ch, err := v.consumeActionChallenge(accountID, "agent_blocked", fields, nonce)
+	if err != nil {
+		return err
+	}
+	return v.verifyAssertion(accountID, ch, assertion)
+}
+
+// AddPasskeyOneShot verifies a one-time passkey-add challenge.
+func (v *Vault) AddPasskeyOneShot(ctx context.Context, accountID string, newPasskey Passkey, nonce string, assertion Assertion) error {
+	if newPasskey.ID == "" || newPasskey.PublicKey == "" {
+		return errors.New("vault: passkey needs id and public_key")
+	}
+	if _, err := parsePasskeyPublicKey(newPasskey.PublicKey); err != nil {
+		return fmt.Errorf("vault: passkey: %w", err)
+	}
+	fields := map[string]any{
+		"account_id": accountID,
+		"passkey": map[string]any{
+			"id": newPasskey.ID, "public_key": newPasskey.PublicKey, "sign_count": newPasskey.SignCount,
+		},
+	}
+	ch, err := v.consumeActionChallenge(accountID, "passkey_add", fields, nonce)
+	if err != nil {
+		return err
+	}
+	if err := v.verifyAssertion(accountID, ch, assertion); err != nil {
+		return err
+	}
+	list, err := v.loadPasskeys(accountID)
+	if err != nil {
+		return err
+	}
+	if len(list) == 0 {
+		return errors.New("vault: no passkey yet; the first one must be sealed in the envelope")
+	}
+	replaced := false
+	for i := range list {
+		if list[i].ID == newPasskey.ID {
+			list[i] = newPasskey
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		list = append(list, newPasskey)
+	}
+	return v.savePasskeys(accountID, list)
 }
 
 func newKeyChallenge(accountID, keyID, service string, hosts []string, rules string) ([]byte, error) {
