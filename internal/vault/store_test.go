@@ -25,10 +25,7 @@ func TestStorePersistsCiphertextOutside(t *testing.T) {
 		t.Fatal(err)
 	}
 	const secret = "sk_live_plaintext_must_never_persist"
-	env, err := WrapKey(pub, []byte(secret))
-	if err != nil {
-		t.Fatal(err)
-	}
+	env := wrapTestKey(t, pub, "acct1", []string{"stripe"}, secret)
 	if _, err := v.SealKey("acct1", "stripe", env); err != nil {
 		t.Fatal(err)
 	}

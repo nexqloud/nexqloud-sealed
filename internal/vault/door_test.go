@@ -37,10 +37,8 @@ func TestDoorEnforcesRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	env, err := WrapKey(pub, []byte("sk_test_secret"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	env := wrapTestKey(t, pub, "acct1", []string{host}, "sk_test_secret")
+
 	if _, err := v.SealKey("acct1", host, env); err != nil {
 		t.Fatalf("seal: %v", err)
 	}

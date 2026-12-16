@@ -127,10 +127,7 @@ func TestSOCKSGateEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	env, err := WrapKey(pub, []byte("real-key-value-123"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	env := wrapTestKey(t, pub, "acct1", []string{host}, "real-key-value-123")
 	keyID, err := v.SealKey("acct1", host, env)
 	if err != nil {
 		t.Fatalf("seal: %v", err)
@@ -292,7 +289,7 @@ func TestDoorPushesReceiptPing(t *testing.T) {
 	}
 	v.SetIngest(recv.URL, "tok")
 	pub, _ := ParseSealPublicKey(v.SealPublicKey())
-	env, _ := WrapKey(pub, []byte("k"))
+	env := wrapTestKey(t, pub, "acct1", []string{"api.stripe.com"}, "k")
 	keyID, _ := v.SealKey("acct1", "api.stripe.com", env)
 	_ = v.SetRule(context.Background(), keyID, []byte("rules:\n  - decision: deny\n"))
 	_ = v.RegisterStandin(context.Background(), "sbk_live_x", "acct1", keyID)

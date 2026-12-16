@@ -50,7 +50,8 @@ func main() {
 		fmt.Printf("[%s] %s: %s\n", status, name, detail)
 	}
 
-	att := getJSON[attestResp](*enclave + "/attest")
+	nonce := strings.Repeat("00", 32)
+	att := getJSON[attestResp](*enclave + "/attest?nonce=" + nonce)
 	if att.Dev {
 		check("attest", true, "dev mode (no SEV-SNP), measurement="+att.Measurement)
 	} else {
@@ -61,7 +62,12 @@ func main() {
 	if pub, err := vault.ParseSealPublicKey(att.SealPubkey); err != nil {
 		check("seal", false, err.Error())
 	} else {
-		env, err := vault.WrapKey(pub, []byte("sk_test_harness"))
+		env, err := vault.WrapSealedKey(pub, vault.SealedKeyPayload{
+			AccountID: *account,
+			Hosts:     []string{*service},
+			Auth:      vault.AuthSpec{Kind: "bearer"},
+			Key:       "sk_test_harness",
+		})
 		if err != nil {
 			check("seal", false, err.Error())
 		} else {

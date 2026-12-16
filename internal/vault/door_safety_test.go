@@ -28,7 +28,7 @@ func TestDoorHoldsStripeFormRefund(t *testing.T) {
 	v.httpClient = upstream.Client()
 
 	pub, _ := ParseSealPublicKey(v.SealPublicKey())
-	env, _ := WrapKey(pub, []byte("sk_live_test"))
+	env := wrapTestKey(t, pub, "acct1", []string{host}, "sk_live_test")
 	if _, err := v.SealKey("acct1", host, env); err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func TestDoorRefusesHostTakeoverPath(t *testing.T) {
 	}
 	v.httpClient = upstream.Client()
 	pub, _ := ParseSealPublicKey(v.SealPublicKey())
-	env, _ := WrapKey(pub, []byte("sk_live_test"))
+	env := wrapTestKey(t, pub, "acct1", []string{host}, "sk_live_test")
 	if _, err := v.SealKey("acct1", host, env); err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +141,7 @@ func TestSwapDoesNotFollowRedirectWithKey(t *testing.T) {
 	v.httpClient = client
 
 	pub, _ := ParseSealPublicKey(v.SealPublicKey())
-	env, _ := WrapKey(pub, []byte("sk_live_test"))
+	env := wrapTestKey(t, pub, "acct1", []string{host}, "sk_live_test")
 	if _, err := v.SealKey("acct1", host, env); err != nil {
 		t.Fatal(err)
 	}

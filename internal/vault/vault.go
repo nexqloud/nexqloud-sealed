@@ -175,8 +175,17 @@ func (v *Vault) SealKey(accountID, service string, envelope []byte) (string, err
 // SealKeyWithID stores the sealed envelope under an explicit key id when given
 // (so the control plane's re-provisioning is idempotent), else a new one.
 func (v *Vault) SealKeyWithID(accountID, service string, envelope []byte, keyID string) (string, error) {
+	payload, err := UnwrapKeyPayload(v.sealPriv, envelope)
+	if err != nil {
+		return "", err
+	}
+	if payload.AccountID != accountID {
+		return "", fmt.Errorf("vault: envelope account does not match")
+	}
+	if !hostAllowed(payload.Hosts, service) {
+		return "", fmt.Errorf("vault: service %q is not in the envelope's hosts", service)
+	}
 	if keyID == "" {
-		var err error
 		keyID, err = newID("key_")
 		if err != nil {
 			return "", err
@@ -218,10 +227,17 @@ func (v *Vault) Swap(ctx context.Context, accountID, service, method, targetHost
 	}
 	box := Box{KeyID: rec.KeyID, AccountID: accountID, Service: service}
 
-	realKey, err := UnwrapKey(v.sealPriv, envelope)
+	payload, err := UnwrapKeyPayload(v.sealPriv, envelope)
 	if err != nil {
 		return SwapResult{}, fmt.Errorf("open customer envelope: %w", err)
 	}
+	if payload.AccountID != accountID {
+		return SwapResult{}, fmt.Errorf("vault: envelope is bound to another account")
+	}
+	if !hostAllowed(payload.Hosts, targetHost) {
+		return SwapResult{}, fmt.Errorf("vault: host %q is not in the sealed key's hosts", targetHost)
+	}
+	realKey := []byte(payload.Key)
 	defer state.Zeroize(realKey)
 
 	upstreamURL, err := buildUpstreamURL(targetHost, path)
@@ -235,7 +251,9 @@ func (v *Vault) Swap(ctx context.Context, accountID, service, method, targetHost
 	for k, val := range headers {
 		req.Header.Set(k, val)
 	}
-	req.Header.Set("Authorization", "Bearer "+string(realKey))
+	if err := applyAuth(req, payload.Auth, realKey); err != nil {
+		return SwapResult{}, err
+	}
 
 	// Never follow a provider redirect with the injected key: return the 3xx
 	// answer to the caller instead.
@@ -270,10 +288,12 @@ func (v *Vault) Swap(ctx context.Context, accountID, service, method, targetHost
 
 // Attestation is the /attest payload: the SEV-SNP report and certificate chain,
 // plus the public keys a customer needs to seal and later verify receipts.
-func (v *Vault) Attestation() (map[string]any, error) {
-	nonce := make([]byte, 32)
-	if _, err := rand.Read(nonce); err != nil {
-		return nil, err
+// Attestation returns the gate's proof for the caller's nonce: a hardware
+// report whose report_data binds sha512("sealedbox-attest/2" ‖ signing_pubkey
+// ‖ seal_pubkey ‖ nonce), so the browser can verify both keys it trusts.
+func (v *Vault) Attestation(nonce []byte) (map[string]any, error) {
+	if len(nonce) != 32 {
+		return nil, fmt.Errorf("attestation nonce must be 32 bytes")
 	}
 
 	out := map[string]any{
@@ -284,7 +304,7 @@ func (v *Vault) Attestation() (map[string]any, error) {
 		"nonce":          hex.EncodeToString(nonce),
 	}
 
-	att, err := enclave.RequestReport(v.signPub, nonce)
+	att, err := enclave.RequestAttestReport(v.signPub, v.sealPriv.PublicKey().Bytes(), nonce)
 	if err != nil {
 		if !devmode.Enabled() {
 			return nil, err

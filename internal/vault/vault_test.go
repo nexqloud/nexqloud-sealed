@@ -64,10 +64,8 @@ func TestSealAndSwap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	env, err := WrapKey(pub, []byte("sk_test_secret"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	env := wrapTestKey(t, pub, "acct1", []string{"stripe", host}, "sk_test_secret")
+
 
 	keyID, err := v.SealKey("acct1", "stripe", env)
 	if err != nil {
@@ -126,7 +124,7 @@ func TestAttestationExposesSealKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	att, err := v.Attestation()
+	att, err := v.Attestation(make([]byte, 32))
 	if err != nil {
 		t.Fatal(err)
 	}

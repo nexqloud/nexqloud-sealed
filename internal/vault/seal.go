@@ -12,14 +12,121 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 )
 
 // sealSchema names the envelope so an opener refuses a shape it does not know.
-const sealSchema = "sealed-vault-key/1"
+// v2 carries the account, hosts, auth shape and key sealed together (G6).
+const sealSchema = "sealed-vault-key/2"
 
 // sealInfo keeps the key wrap in its own domain so it can never be confused with
 // another derivation from the same shared secret.
-const sealInfo = "sealed-vault-key/1|wrap"
+const sealInfo = "sealed-vault-key/2|wrap"
+
+// AuthSpec says where the real key belongs in the outbound request.
+type AuthSpec struct {
+	Kind     string `json:"kind"`               // bearer (default), basic, header, query
+	Name     string `json:"name,omitempty"`     // header or query parameter name
+	Username string `json:"username,omitempty"` // basic auth user
+}
+
+// SealedKeyPayload is the plaintext inside a v2 envelope: the customer's key
+// and the facts the vault must not take from the control plane.
+type SealedKeyPayload struct {
+	AccountID string   `json:"account_id"`
+	Hosts     []string `json:"hosts"`
+	Auth      AuthSpec `json:"auth"`
+	Key       string   `json:"key"`
+}
+
+// WrapSealedKey seals a structured payload into the v2 envelope.
+func WrapSealedKey(pub *ecdh.PublicKey, payload SealedKeyPayload) ([]byte, error) {
+	if payload.AccountID == "" || len(payload.Hosts) == 0 || payload.Key == "" {
+		return nil, errors.New("sealed key payload needs account_id, hosts and key")
+	}
+	if err := payload.Auth.validate(); err != nil {
+		return nil, err
+	}
+	plaintext, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	return WrapKey(pub, plaintext)
+}
+
+// UnwrapKeyPayload opens a v2 envelope and returns the structured payload.
+func UnwrapKeyPayload(priv *ecdh.PrivateKey, raw []byte) (SealedKeyPayload, error) {
+	plaintext, err := UnwrapKey(priv, raw)
+	if err != nil {
+		return SealedKeyPayload{}, err
+	}
+	var payload SealedKeyPayload
+	if err := json.Unmarshal(plaintext, &payload); err != nil {
+		return SealedKeyPayload{}, fmt.Errorf("%w: payload: %v", ErrEnvelope, err)
+	}
+	if payload.AccountID == "" || len(payload.Hosts) == 0 || payload.Key == "" {
+		return SealedKeyPayload{}, fmt.Errorf("%w: payload is missing account_id, hosts or key", ErrEnvelope)
+	}
+	if err := payload.Auth.validate(); err != nil {
+		return SealedKeyPayload{}, fmt.Errorf("%w: %v", ErrEnvelope, err)
+	}
+	return payload, nil
+}
+
+func (a AuthSpec) kind() string {
+	if a.Kind == "" {
+		return "bearer"
+	}
+	return a.Kind
+}
+
+func (a AuthSpec) validate() error {
+	switch a.kind() {
+	case "bearer", "basic":
+		return nil
+	case "header", "query":
+		if a.Name == "" {
+			return errors.New("auth name is required for header/query auth")
+		}
+		if strings.EqualFold(a.Name, "Host") {
+			return errors.New("auth name may not be Host")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown auth kind %q", a.Kind)
+	}
+}
+
+func hostAllowed(hosts []string, target string) bool {
+	for _, h := range hosts {
+		if strings.EqualFold(strings.TrimSpace(h), strings.TrimSpace(target)) {
+			return true
+		}
+	}
+	return false
+}
+
+// applyAuth injects the real key in the shape the provider expects.
+func applyAuth(req *http.Request, auth AuthSpec, realKey []byte) error {
+	if err := auth.validate(); err != nil {
+		return err
+	}
+	switch auth.kind() {
+	case "bearer":
+		req.Header.Set("Authorization", "Bearer "+string(realKey))
+	case "basic":
+		user := auth.Username
+		req.SetBasicAuth(user, string(realKey))
+	case "header":
+		req.Header.Set(auth.Name, string(realKey))
+	case "query":
+		q := req.URL.Query()
+		q.Set(auth.Name, string(realKey))
+		req.URL.RawQuery = q.Encode()
+	}
+	return nil
+}
 
 var ErrEnvelope = errors.New("vault: envelope cannot be opened")
 

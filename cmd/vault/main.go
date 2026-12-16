@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -256,7 +257,13 @@ func (s *server) handleAttest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	att, err := s.vault.Attestation()
+	nonceHex := strings.TrimSpace(r.URL.Query().Get("nonce"))
+	nonce, err := hex.DecodeString(nonceHex)
+	if err != nil || len(nonce) != 32 {
+		http.Error(w, "nonce query parameter must be 32 bytes of hex", http.StatusBadRequest)
+		return
+	}
+	att, err := s.vault.Attestation(nonce)
 	if err != nil {
 		log.Printf("attest: %v", err)
 		http.Error(w, "attestation failed", http.StatusInternalServerError)

@@ -24,6 +24,7 @@ func init() {
 func main() {
 	js.Global().Set("verifyReceipt", js.FuncOf(verifyReceipt))
 	js.Global().Set("verifyDeletion", js.FuncOf(verifyDeletion))
+	js.Global().Set("verifyGateAttest", js.FuncOf(verifyGateAttest))
 	<-make(chan struct{})
 }
 
@@ -56,6 +57,36 @@ func verifyReceipt(_ js.Value, args []js.Value) any {
 	}
 
 	result := verify.VerifyReceiptJSONOpts([]byte(receiptJSON), opts)
+	out, err := json.Marshal(result)
+	if err != nil {
+		return errorResult(err.Error())
+	}
+	return string(out)
+}
+
+// verifyGateAttest(attJSON, nonceHex, measurementsJSON?) checks a /attest
+// response before the browser seals a key to it.
+func verifyGateAttest(_ js.Value, args []js.Value) any {
+	if len(args) < 1 {
+		return errorResult("expected attestation JSON string")
+	}
+	attJSON := []byte(args[0].String())
+	nonceHex := ""
+	if len(args) > 1 {
+		nonceHex = args[1].String()
+	}
+	opts := verify.VerifyOpts{RootsCatalog: hardwareRootsCatalog}
+	if len(args) > 2 && args[2].Truthy() {
+		raw := args[2].String()
+		if raw != "" {
+			var measurements []string
+			if err := json.Unmarshal([]byte(raw), &measurements); err != nil {
+				return errorResult(fmt.Sprintf("parse measurements JSON: %v", err))
+			}
+			opts.Measurements = measurements
+		}
+	}
+	result := verify.VerifyGateAttestation(attJSON, nonceHex, opts)
 	out, err := json.Marshal(result)
 	if err != nil {
 		return errorResult(err.Error())
