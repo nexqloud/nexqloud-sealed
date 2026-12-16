@@ -527,10 +527,24 @@ func (v *Vault) SetRule(ctx context.Context, accountID string, ruleYAML []byte) 
 	if o, err := v.KeyOwner(accountID); err == nil && o != "" {
 		owner = o
 	}
-	if v.HasPasskeys(owner) {
+	_, existing := v.store.Get(ctx, rulesStoreKey(accountID))
+	if existing == nil && v.HasPasskeys(owner) && !rulesAreRestrictive(ruleYAML) {
 		return errSignedRuleRequired
 	}
 	return v.store.Put(ctx, rulesStoreKey(accountID), ruleYAML)
+}
+
+func rulesAreRestrictive(ruleYAML []byte) bool {
+	rs, err := ParseRules(ruleYAML)
+	if err != nil || len(rs.Rules) == 0 {
+		return false
+	}
+	for _, r := range rs.Rules {
+		if r.Decision == DecisionAllow {
+			return false
+		}
+	}
+	return true
 }
 
 var errSignedRuleRequired = errors.New("vault: rule change requires a signed passkey assertion")
@@ -569,7 +583,9 @@ func (v *Vault) SetSignedRule(ctx context.Context, accountID, ruleID, rule strin
 	}
 	curVer, curRule := v.RuleVersion(ruleID)
 	if version == curVer && rule == curRule {
-		return nil
+		// Same signed rule re-pushed (reconcile after restart): make sure the
+		// stored rule body matches even if a restrictive pause rule replaced it.
+		return v.store.Put(ctx, rulesStoreKey(ruleID), []byte(rule))
 	}
 	if version <= curVer {
 		return fmt.Errorf("vault: rule version %d is not newer than %d", version, curVer)

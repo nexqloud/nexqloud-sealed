@@ -105,9 +105,13 @@ func setupPasskeyAccount(t *testing.T) (*Vault, *testPasskey, *testPasskey, stri
 
 func TestRuleChangeNeedsSignedPasskey(t *testing.T) {
 	v, pk1, _, keyID := setupPasskeyAccount(t)
-	rule := "rules:\n  - service: \"*\"\n    decision: deny\n"
+	// The very first rule (creation preset) may arrive unsigned if restrictive.
+	if err := v.SetRule(context.Background(), keyID, []byte("rules:\n  - service: \"*\"\n    decision: deny\n")); err != nil {
+		t.Fatalf("initial restrictive rule: %v", err)
+	}
+	rule := "rules:\n  - service: \"*\"\n    decision: allow\n"
 	if err := v.SetRule(context.Background(), keyID, []byte(rule)); !errors.Is(err, errSignedRuleRequired) {
-		t.Fatalf("unsigned rule change: err = %v, want errSignedRuleRequired", err)
+		t.Fatalf("unsigned loosening rule change: err = %v, want errSignedRuleRequired", err)
 	}
 	ch, _ := ruleChallenge("acct1", keyID, rule, 1)
 	if err := v.SetSignedRule(context.Background(), "acct1", keyID, rule, 1, pk1.assert(t, ch)); err != nil {
@@ -118,11 +122,19 @@ func TestRuleChangeNeedsSignedPasskey(t *testing.T) {
 		t.Fatalf("re-push same version: %v", err)
 	}
 	// Same version with a different rule is refused.
-	if err := v.SetSignedRule(context.Background(), "acct1", keyID, "rules:\n  - service: \"*\"\n    decision: allow\n", 1, pk1.assert(t, ch)); err == nil {
+	if err := v.SetSignedRule(context.Background(), "acct1", keyID, "rules:\n  - service: \"*\"\n    decision: hold\n", 1, pk1.assert(t, ch)); err == nil {
 		t.Fatal("same version with a changed rule must be refused")
 	}
-	// Replay of the old version after a newer one is refused.
-	rule2 := "rules:\n  - service: \"*\"\n    decision: allow\n"
+	// A purely restrictive rule (pause/refuse-all) may still be pushed unsigned.
+	if err := v.SetRule(context.Background(), keyID, []byte("rules:\n  - service: \"*\"\n    decision: deny\n")); err != nil {
+		t.Fatalf("unsigned restrictive pause rule: %v", err)
+	}
+	// Re-pushing the signed rule restores it.
+	if err := v.SetSignedRule(context.Background(), "acct1", keyID, rule, 1, Assertion{}); err != nil {
+		t.Fatalf("signed rule restore after pause: %v", err)
+	}
+	// A newer version is accepted and an old one replayed afterwards is refused.
+	rule2 := "rules:\n  - service: \"*\"\n    decision: deny\n"
 	ch2, _ := ruleChallenge("acct1", keyID, rule2, 2)
 	if err := v.SetSignedRule(context.Background(), "acct1", keyID, rule2, 2, pk1.assert(t, ch2)); err != nil {
 		t.Fatalf("signed rule v2: %v", err)
@@ -130,7 +142,7 @@ func TestRuleChangeNeedsSignedPasskey(t *testing.T) {
 	if err := v.SetSignedRule(context.Background(), "acct1", keyID, rule, 1, pk1.assert(t, ch)); err == nil {
 		t.Fatal("old rule version replay must be refused")
 	}
-	// Wrong passkey / wrong challenge fails.
+	// Bad signature fails.
 	bad, _ := ruleChallenge("acct1", keyID, rule2, 3)
 	a := pk1.assert(t, bad)
 	a.Signature = base64.StdEncoding.EncodeToString([]byte("bogus"))
