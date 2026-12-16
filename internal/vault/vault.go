@@ -224,7 +224,7 @@ func (v *Vault) SealKeyLocked(accountID, service string, envelope []byte, keyID 
 	if err != nil {
 		return "", "", "", err
 	}
-	if err := v.pinPasskeysFromEnvelope(accountID, payload.Passkeys); err != nil {
+	if err := v.pinPasskeysFromEnvelope(accountID, payload.Passkeys, payload.RecoveryHash); err != nil {
 		return "", "", "", err
 	}
 	locked := base64.StdEncoding.EncodeToString(state.Seal(boxKey, plaintext))

@@ -89,7 +89,7 @@ func setupPasskeyAccount(t *testing.T) (*Vault, *testPasskey, *testPasskey, stri
 	pub, _ := ParseSealPublicKey(v.SealPublicKey())
 	env, err := WrapSealedKey(pub, SealedKeyPayload{
 		AccountID: "acct1", Hosts: []string{"api.stripe.com"}, Auth: AuthSpec{Kind: "bearer"}, Key: "k",
-		Passkeys: []Passkey{pk1.pk, pk2.pk},
+		Passkeys: []Passkey{pk1.pk, pk2.pk}, RecoveryHash: recoveryHashA,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -202,20 +202,63 @@ func TestPasskeyAssertionReplayAndChallenges(t *testing.T) {
 	}
 }
 
-func TestRequireTwoPasskeysAtSetup(t *testing.T) {
+func TestSetupNeedsPasskeyAndRecovery(t *testing.T) {
 	t.Setenv("NEXQLOUD_DEV", "1")
 	t.Setenv("NEXQLOUD_PASSKEY_ORIGINS", testPasskeyOrigin)
 	t.Setenv("NEXQLOUD_PASSKEY_RPID", testPasskeyRPID)
 	v, _ := New()
 	one := newTestPasskey(t, "only")
 	pub, _ := ParseSealPublicKey(v.SealPublicKey())
+
+	// One passkey without a recovery code is refused.
 	env, _ := WrapSealedKey(pub, SealedKeyPayload{
 		AccountID: "acct1", Hosts: []string{"api.stripe.com"}, Auth: AuthSpec{Kind: "bearer"}, Key: "k",
 		Passkeys: []Passkey{one.pk},
 	})
 	if _, _, _, err := v.SealKeyLocked("acct1", "api.stripe.com", env, ""); err == nil {
-		t.Fatal("setup with one passkey must be refused (require two)")
+		t.Fatal("setup without a recovery code must be refused")
+	}
+
+	// One passkey plus a recovery code is enough.
+	v2, _ := New()
+	pub2, _ := ParseSealPublicKey(v2.SealPublicKey())
+	env, _ = WrapSealedKey(pub2, SealedKeyPayload{
+		AccountID: "acct1", Hosts: []string{"api.stripe.com"}, Auth: AuthSpec{Kind: "bearer"}, Key: "k",
+		Passkeys: []Passkey{one.pk}, RecoveryHash: recoveryHashA,
+	})
+	if _, _, _, err := v2.SealKeyLocked("acct1", "api.stripe.com", env, ""); err != nil {
+		t.Fatalf("setup with one passkey and a recovery code: %v", err)
 	}
 }
+
+func TestRecoveryResetsPasskeys(t *testing.T) {
+	v, pk1, _, _ := setupPasskeyAccount(t)
+	fresh := newTestPasskey(t, "new-phone")
+	if err := v.ResetPasskeysWithRecovery("acct1", []Passkey{fresh.pk}, recoveryHashB, recoveryHashB); err == nil {
+		t.Fatal("wrong recovery code must be refused")
+	}
+	if err := v.ResetPasskeysWithRecovery("acct1", []Passkey{fresh.pk}, recoveryHashA, recoveryHashB); err != nil {
+		t.Fatalf("recovery reset: %v", err)
+	}
+	// Old passkey is gone; the new one works and the recovery code is rotated.
+	ch, _ := approvalChallenge("acct1", "apr_1", "approve")
+	if err := v.VerifyApprovalDecision("acct1", "apr_1", "approve", pk1.assert(t, ch)); err == nil {
+		t.Fatal("old passkey must no longer verify after reset")
+	}
+	if err := v.VerifyApprovalDecision("acct1", "apr_1", "approve", fresh.assert(t, ch)); err != nil {
+		t.Fatalf("new passkey after reset: %v", err)
+	}
+	if err := v.ResetPasskeysWithRecovery("acct1", []Passkey{fresh.pk}, recoveryHashA, recoveryHashC); err == nil {
+		t.Fatal("old recovery code must be single-use")
+	}
+}
+
+const (
+	recoveryHashA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	recoveryHashB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	recoveryHashC = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+)
+
+var _ = http.MethodGet
 
 var _ = http.MethodGet

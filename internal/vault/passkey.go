@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -127,16 +128,9 @@ func (v *Vault) HasPasskeys(accountID string) bool {
 	return err == nil && len(list) > 0
 }
 
-func (v *Vault) pinPasskeysFromEnvelope(accountID string, passkeys []Passkey) error {
+func validPasskeys(passkeys []Passkey) error {
 	if len(passkeys) == 0 {
-		return nil
-	}
-	existing, err := v.loadPasskeys(accountID)
-	if err != nil {
-		return err
-	}
-	if len(existing) > 0 {
-		return errors.New("vault: account already has passkeys; add more with a signed assertion")
+		return errors.New("vault: at least one passkey is required")
 	}
 	seen := map[string]bool{}
 	for i := range passkeys {
@@ -152,10 +146,96 @@ func (v *Vault) pinPasskeysFromEnvelope(accountID string, passkeys []Passkey) er
 		}
 		seen[p.ID] = true
 	}
-	if len(passkeys) < 2 {
-		return errors.New("vault: require two passkeys at setup so one can be lost")
+	return nil
+}
+
+func validRecoveryHash(h string) bool {
+	if len(h) != 64 {
+		return false
 	}
-	return v.savePasskeys(accountID, passkeys)
+	_, err := hex.DecodeString(h)
+	return err == nil
+}
+
+func (v *Vault) pinPasskeysFromEnvelope(accountID string, passkeys []Passkey, recoveryHash string) error {
+	if len(passkeys) == 0 {
+		if recoveryHash != "" {
+			return errors.New("vault: a recovery code requires a passkey at setup")
+		}
+		return nil
+	}
+	existing, err := v.loadPasskeys(accountID)
+	if err != nil {
+		return err
+	}
+	if len(existing) > 0 {
+		return errors.New("vault: account already has passkeys; add more with a signed assertion")
+	}
+	if err := validPasskeys(passkeys); err != nil {
+		return err
+	}
+	if !validRecoveryHash(recoveryHash) {
+		return errors.New("vault: a recovery code hash is required at setup")
+	}
+	if err := v.savePasskeys(accountID, passkeys); err != nil {
+		return err
+	}
+	return v.saveRecoveryHash(accountID, recoveryHash)
+}
+
+func recoveryStoreKey(accountID string) string { return "recovery:" + accountID }
+
+func (v *Vault) loadRecoveryHash(accountID string) (string, error) {
+	raw, err := v.store.Get(contextBg(), recoveryStoreKey(accountID))
+	if err != nil {
+		return "", err
+	}
+	wrapped, err := base64.StdEncoding.DecodeString(string(raw))
+	if err != nil {
+		return "", err
+	}
+	seed, _, err := v.loadOrCreateSeed(accountID)
+	if err != nil {
+		return "", err
+	}
+	defer state.Zeroize(seed)
+	plaintext, err := state.Open(deriveBoxKey(seed, accountID, "--recovery--"), wrapped)
+	if err != nil {
+		return "", err
+	}
+	return string(plaintext), nil
+}
+
+func (v *Vault) saveRecoveryHash(accountID, hash string) error {
+	seed, _, err := v.loadOrCreateSeed(accountID)
+	if err != nil {
+		return err
+	}
+	defer state.Zeroize(seed)
+	wrapped := state.Seal(deriveBoxKey(seed, accountID, "--recovery--"), []byte(hash))
+	return v.store.Put(contextBg(), recoveryStoreKey(accountID), []byte(base64.StdEncoding.EncodeToString(wrapped)))
+}
+
+// ResetPasskeysWithRecovery replaces the account's passkeys and recovery code
+// when the customer lost every passkey and presents their recovery code hash.
+func (v *Vault) ResetPasskeysWithRecovery(accountID string, passkeys []Passkey, codeHash, newCodeHash string) error {
+	if !validRecoveryHash(codeHash) || !validRecoveryHash(newCodeHash) {
+		return errors.New("vault: recovery code hash must be 64 hex characters")
+	}
+	if err := validPasskeys(passkeys); err != nil {
+		return err
+	}
+	stored, err := v.loadRecoveryHash(accountID)
+	if err != nil || stored == "" {
+		return errors.New("vault: no recovery code is set for this account")
+	}
+	if !hmacEqual([]byte(stored), []byte(codeHash)) {
+		return errors.New("vault: recovery code does not match")
+	}
+	if err := v.savePasskeys(accountID, passkeys); err != nil {
+		return err
+	}
+	return v.saveRecoveryHash(accountID, newCodeHash)
 }
 
 // AddPasskey adds or replaces a passkey after verifying an assertion from an
@@ -265,10 +345,18 @@ func agentBlockedChallenge(accountID, agentID string, blocked bool) ([]byte, err
 
 func passkeyAddChallenge(accountID string, p Passkey) ([]byte, error) {
 	return canonicalChallenge(struct {
-		Action    string  `json:"action"`
-		AccountID string  `json:"account_id"`
-		Passkey   Passkey `json:"passkey"`
-	}{"passkey_add", accountID, p})
+		Action    string `json:"action"`
+		AccountID string `json:"account_id"`
+		Passkey   struct {
+			ID        string `json:"id"`
+			PublicKey string `json:"public_key"`
+			SignCount uint32 `json:"sign_count"`
+		} `json:"passkey"`
+	}{"passkey_add", accountID, struct {
+		ID        string `json:"id"`
+		PublicKey string `json:"public_key"`
+		SignCount uint32 `json:"sign_count"`
+	}{p.ID, p.PublicKey, p.SignCount}})
 }
 
 func allowedPasskeyOrigins() []string {

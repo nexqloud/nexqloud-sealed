@@ -269,9 +269,12 @@ func (s *server) handlePasskeys(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		AccountID string         `json:"account_id"`
-		Passkey   vault.Passkey  `json:"passkey"`
-		Assertion vault.Assertion `json:"assertion"`
+		AccountID          string          `json:"account_id"`
+		Passkey            vault.Passkey   `json:"passkey"`
+		Assertion          vault.Assertion `json:"assertion"`
+		RecoveryCodeHash   string          `json:"recovery_code_hash"`
+		NewRecoveryHash    string          `json:"new_recovery_code_hash"`
+		NewPasskeys        []vault.Passkey `json:"new_passkeys"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
@@ -279,6 +282,15 @@ func (s *server) handlePasskeys(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.AccountID == "" {
 		http.Error(w, "account_id is required", http.StatusBadRequest)
+		return
+	}
+	if req.RecoveryCodeHash != "" {
+		if err := s.vault.ResetPasskeysWithRecovery(req.AccountID, req.NewPasskeys, req.RecoveryCodeHash, req.NewRecoveryHash); err != nil {
+			log.Printf("recovery reset refused: %v", err)
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if err := s.vault.AddPasskey(req.AccountID, req.Passkey, req.Assertion); err != nil {
