@@ -3,8 +3,8 @@ package vault
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
 	"crypto/hkdf"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -33,11 +33,13 @@ type secureStore struct {
 	base      Store
 	wrap      []byte
 	mu        sync.Mutex
+	saveMu    sync.Mutex
 	seq       uint64
 	root      string
 	prevRoot  string
 	records   map[string]recordMeta
 	pending   *pendingHead
+	overlay   map[string][]byte
 	anchorURL string
 	client    *http.Client
 	frozen    atomic.Bool
@@ -74,6 +76,7 @@ type signedHead struct {
 var (
 	ErrIntegrity = errors.New("vault: state record failed authentication")
 	ErrFrozen    = errors.New("vault: state is frozen during handoff")
+	ErrNotSaved  = errors.New("vault: active, not saved yet")
 )
 
 const manifestStoreKey = "!manifest"
@@ -98,10 +101,11 @@ func computeRoot(records map[string]recordMeta) string {
 
 func newSecureStore(base Store, wrap []byte) (*secureStore, error) {
 	s := &secureStore{
-		base:     base,
-		wrap:     wrap,
-		records:  map[string]recordMeta{},
-		client:   &http.Client{Timeout: 15 * time.Second},
+		base:      base,
+		wrap:      wrap,
+		records:   map[string]recordMeta{},
+		overlay:   map[string][]byte{},
+		client:    &http.Client{Timeout: 15 * time.Second},
 		anchorURL: strings.TrimSpace(os.Getenv("NEXQLOUD_STATE_ANCHOR_URL")),
 	}
 	if s.anchorURL == "" && devmode.CompiledOut() {
@@ -261,6 +265,9 @@ func (s *secureStore) checkAnchorOnBoot() error {
 func (s *secureStore) Get(ctx context.Context, key string) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if v, ok := s.overlay[key]; ok {
+		return append([]byte(nil), v...), nil
+	}
 	meta, ok := s.records[key]
 	if !ok {
 		// A record the manifest does not know is not served, even if raw
@@ -278,7 +285,7 @@ func (s *secureStore) Get(ctx context.Context, key string) ([]byte, error) {
 		if p, touched := s.pending.records[key]; touched && p.Hash != meta.Hash {
 			old := s.pending.old[key]
 			if old == nil {
-				return nil, ErrNotFound
+				return nil, fmt.Errorf("state record %s missing: %w", key, ErrIntegrity)
 			}
 			raw = old
 		}
@@ -298,27 +305,73 @@ func (s *secureStore) Put(ctx context.Context, key string, value []byte) error {
 	return s.PutBatch(ctx, []Entry{{Key: key, Value: value}})
 }
 
-// PutBatch saves every changed entry and the new manifest as one batch, then
-// publishes the head. Memory follows the committed state: an entry only
-// becomes visible after its head is published, and a head left unpublished
-// (disk ahead of anchor) is re-published before any newer save.
 func (s *secureStore) PutBatch(ctx context.Context, entries []Entry) error {
+	return s.put(ctx, entries, false)
+}
+
+// PutRestricting applies a narrowing change (block, pause) in memory at once
+// and saves it; if the save or publish fails the change stays active and
+// ErrNotSaved is returned, and it is saved with the next successful commit.
+func (s *secureStore) PutRestricting(ctx context.Context, entries []Entry) error {
+	tagged := make([]Entry, len(entries))
+	for i, e := range entries {
+		e.Restricting = true
+		tagged[i] = e
+	}
+	return s.put(ctx, tagged, true)
+}
+
+// put saves every changed entry and the new manifest as one batch, then
+// publishes the head. Memory follows the committed state: an allowing entry
+// only becomes visible after its head is published, and a head left
+// unpublished (disk ahead of anchor) is re-published before any newer save.
+// Restricting entries live in the overlay from the moment they arrive; any
+// newer save for the same key overrides them.
+func (s *secureStore) put(ctx context.Context, entries []Entry, restricting bool) error {
 	if s.frozen.Load() {
 		return ErrFrozen
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.resolvePending(); err != nil {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	if restricting {
+		s.mu.Lock()
+		for _, e := range entries {
+			s.overlay[e.Key] = append([]byte(nil), e.Value...)
+		}
+		s.mu.Unlock()
+	}
+	fail := func(err error) error {
+		if restricting {
+			return fmt.Errorf("%w: %v", ErrNotSaved, err)
+		}
 		return err
 	}
-	changed := make([]Entry, 0, len(entries))
+	if err := s.resolvePending(); err != nil {
+		return fail(err)
+	}
+	s.mu.Lock()
+	requested := make(map[string]bool, len(entries))
+	all := make([]Entry, 0, len(entries)+len(s.overlay))
 	for _, e := range entries {
+		requested[e.Key] = true
+		all = append(all, e)
+	}
+	for k, v := range s.overlay {
+		if requested[k] {
+			continue
+		}
+		all = append(all, Entry{Key: k, Value: v, Restricting: true})
+	}
+	changed := make([]Entry, 0, len(all))
+	for _, e := range all {
 		if s.unchanged(e.Key, e.Value) {
 			continue
 		}
 		changed = append(changed, e)
 	}
 	if len(changed) == 0 {
+		s.overlay = map[string][]byte{}
+		s.mu.Unlock()
 		return nil
 	}
 	seq := s.seq + 1
@@ -338,50 +391,78 @@ func (s *secureStore) PutBatch(ctx context.Context, entries []Entry) error {
 		}
 		blob, err := s.sealRecord(e.Key, e.Value)
 		if err != nil {
-			return err
+			s.mu.Unlock()
+			return fail(err)
 		}
 		sum := sha256.Sum256(e.Value)
 		records[e.Key] = recordMeta{Seq: seq, Hash: hex.EncodeToString(sum[:])}
-		batch = append(batch, Entry{Key: e.Key, Value: blob})
+		batch = append(batch, Entry{Key: e.Key, Value: blob, Restricting: restricting})
 	}
 	root := computeRoot(records)
 	m := stateManifest{Seq: seq, Root: root, PrevRoot: s.root, Records: records}
 	plain, err := json.Marshal(m)
 	if err != nil {
-		return err
+		s.mu.Unlock()
+		return fail(err)
 	}
 	mb, err := s.sealRecord(manifestStoreKey, plain)
 	if err != nil {
-		return err
+		s.mu.Unlock()
+		return fail(err)
 	}
-	batch = append(batch, Entry{Key: manifestStoreKey, Value: mb})
+	batch = append(batch, Entry{Key: manifestStoreKey, Value: mb, Restricting: restricting})
+	if rs, ok := s.base.(interface{ setReserve(int64) }); ok {
+		rs.setReserve(2 * int64(len(mb)))
+	}
 	if err := s.base.PutBatch(ctx, batch); err != nil {
-		return err
+		s.mu.Unlock()
+		return fail(err)
 	}
 	s.pending = &pendingHead{seq: seq, root: root, records: records, old: old}
+	s.mu.Unlock()
 	if err := s.publishHead(seq, root); err != nil {
-		return err
+		return fail(err)
 	}
-	s.commitPending()
+	s.mu.Lock()
+	s.commitPendingLocked()
+	s.overlay = map[string][]byte{}
+	s.mu.Unlock()
 	return nil
 }
 
 func (s *secureStore) resolvePending() error {
+	s.mu.Lock()
 	if s.pending == nil {
+		s.mu.Unlock()
 		return nil
 	}
-	if err := s.publishHead(s.pending.seq, s.pending.root); err != nil {
+	seq, root := s.pending.seq, s.pending.root
+	s.mu.Unlock()
+	if err := s.publishHead(seq, root); err != nil {
 		return err
 	}
-	s.commitPending()
+	s.mu.Lock()
+	s.commitPendingLocked()
+	s.mu.Unlock()
 	return nil
 }
 
-func (s *secureStore) commitPending() {
+func (s *secureStore) commitPendingLocked() {
 	s.seq = s.pending.seq
 	s.root = s.pending.root
 	s.records = s.pending.records
 	s.pending = nil
+}
+
+func (s *secureStore) diskUsage() (used, capacity int64, full bool, ok bool) {
+	type statser interface {
+		stats() (int64, int64, bool)
+	}
+	if st, k := s.base.(statser); k {
+		u, c, f := st.stats()
+		return u, c, f, true
+	}
+	return 0, 0, false, false
 }
 
 // unchanged reports whether the committed manifest already holds this exact
@@ -413,6 +494,9 @@ func (s *secureStore) unchanged(key string, value []byte) bool {
 func (s *secureStore) HasRecord(name string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, ok := s.overlay[name]; ok {
+		return true
+	}
 	_, ok := s.records[name]
 	return ok
 }
@@ -421,16 +505,26 @@ func (s *secureStore) HasRecord(name string) bool {
 func (s *secureStore) ListKeys() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]string, 0, len(s.records))
+	seen := make(map[string]bool, len(s.records)+len(s.overlay))
+	out := make([]string, 0, len(s.records)+len(s.overlay))
 	for k := range s.records {
-		out = append(out, k)
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	for k := range s.overlay {
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
 	}
 	sort.Strings(out)
 	return out
 }
 
-func (s *secureStore) Freeze()   { s.frozen.Store(true) }
-func (s *secureStore) Unfreeze() { s.frozen.Store(false) }
+func (s *secureStore) Freeze()      { s.frozen.Store(true) }
+func (s *secureStore) Unfreeze()    { s.frozen.Store(false) }
 func (s *secureStore) Frozen() bool { return s.frozen.Load() }
 
 // Head returns the current sequence and root for the handoff/tests.
