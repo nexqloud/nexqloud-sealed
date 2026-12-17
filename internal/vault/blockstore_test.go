@@ -49,7 +49,7 @@ func TestBlockStorePersistsAcrossReopenAndRejectsTamper(t *testing.T) {
 
 	// Flip a byte in the persisted record: the store must not surface it.
 	raw, _ := os.ReadFile(path)
-	for i := blockHeader; i < blockHeader+20; i++ {
+	for i := batchHeader; i < batchHeader+20; i++ {
 		if raw[i] != 0 {
 			raw[i] ^= 0xff
 			break

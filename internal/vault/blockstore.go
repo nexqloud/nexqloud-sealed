@@ -12,14 +12,18 @@ import (
 )
 
 // blockStore keeps the vault's wrapped state on a raw virtio-blk disk (no
-// filesystem in the measured guest). Records are an append-only log; every
-// value is already sealed under the chip key by the vault, so the host can
-// read or wipe the disk but cannot open or forge an entry (bad CRC/auth fails
-// closed). The host could roll back to an older disk, which receipts and rule
-// versions make visible.
+// filesystem in the measured guest). State is an append-only log of batches;
+// every value is already sealed under the chip key by the vault, so the host
+// can read or wipe the disk but cannot open or forge an entry (bad CRC/auth
+// fails closed). A batch is written whole and applied on replay only when its
+// length and CRC are intact, so a crash never leaves half a save behind. The
+// host could roll back to an older disk, which receipts and rule versions make
+// visible.
 
-const blockMagic = "NQK1"
-const blockHeader = 16
+const batchMagic = "NQK2"
+const batchHeader = 16
+const entryHeader = 8
+const maxBatchBytes = 32 << 20
 
 type blockStore struct {
 	mu  sync.Mutex
@@ -49,34 +53,60 @@ func (s *blockStore) replay() error {
 		return err
 	}
 	var off int64
-	hdr := make([]byte, blockHeader)
-	for off+blockHeader <= size {
+	hdr := make([]byte, batchHeader)
+	for off+batchHeader <= size {
 		if _, err := s.f.ReadAt(hdr, off); err != nil {
 			return err
 		}
-		if string(hdr[:4]) != blockMagic {
+		if string(hdr[:4]) != batchMagic {
 			break // end of log (zeroed disk or torn tail)
 		}
-		keyLen := int64(binary.BigEndian.Uint32(hdr[4:8]))
-		valLen := int64(binary.BigEndian.Uint32(hdr[8:12]))
+		count := int(binary.BigEndian.Uint32(hdr[4:8]))
+		plen := int64(binary.BigEndian.Uint32(hdr[8:12]))
 		sum := binary.BigEndian.Uint32(hdr[12:16])
-		if keyLen <= 0 || keyLen > 1<<20 || valLen < 0 || valLen > 8<<20 || off+blockHeader+keyLen+valLen > size {
+		if count <= 0 || count > 1<<20 || plen < 0 || plen > maxBatchBytes || off+batchHeader+plen > size {
 			break
 		}
-		buf := make([]byte, keyLen+valLen)
-		if _, err := s.f.ReadAt(buf, off+blockHeader); err != nil {
+		payload := make([]byte, plen)
+		if _, err := s.f.ReadAt(payload, off+batchHeader); err != nil {
 			return err
 		}
-		if crc32.ChecksumIEEE(buf) != sum {
-			break // corrupt tail; ignore records from here on
+		if crc32.ChecksumIEEE(payload) != sum {
+			break // corrupt or unfinished batch: ignore it and anything after
 		}
-		key := string(buf[:keyLen])
-		val := append([]byte(nil), buf[keyLen:]...)
-		s.m[key] = val
-		off += blockHeader + keyLen + valLen
+		entries, ok := parseBatch(payload, count)
+		if !ok {
+			break
+		}
+		for k, v := range entries {
+			s.m[k] = v
+		}
+		off += batchHeader + plen
 	}
 	s.end = off
 	return nil
+}
+
+func parseBatch(payload []byte, count int) (map[string][]byte, bool) {
+	out := make(map[string][]byte, count)
+	off := 0
+	for i := 0; i < count; i++ {
+		if off+entryHeader > len(payload) {
+			return nil, false
+		}
+		klen := int(binary.BigEndian.Uint32(payload[off : off+4]))
+		vlen := int(binary.BigEndian.Uint32(payload[off+4 : off+8]))
+		off += entryHeader
+		if klen <= 0 || klen > 1<<20 || vlen < 0 || vlen > 8<<20 || off+klen+vlen > len(payload) {
+			return nil, false
+		}
+		out[string(payload[off:off+klen])] = append([]byte(nil), payload[off+klen:off+klen+vlen]...)
+		off += klen + vlen
+	}
+	if off != len(payload) {
+		return nil, false
+	}
+	return out, true
 }
 
 func (s *blockStore) Get(_ context.Context, key string) ([]byte, error) {
@@ -89,21 +119,41 @@ func (s *blockStore) Get(_ context.Context, key string) ([]byte, error) {
 	return append([]byte(nil), v...), nil
 }
 
-func (s *blockStore) Put(_ context.Context, key string, value []byte) error {
+func (s *blockStore) Put(ctx context.Context, key string, value []byte) error {
+	return s.PutBatch(ctx, []Entry{{Key: key, Value: value}})
+}
+
+func (s *blockStore) PutBatch(_ context.Context, entries []Entry) error {
+	if len(entries) == 0 {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(key) == 0 || len(key) > 1<<20 || len(value) > 8<<20 {
-		return errors.New("vault: block store record too large")
+	plen := 0
+	for _, e := range entries {
+		if len(e.Key) == 0 || len(e.Key) > 1<<20 || len(e.Value) > 8<<20 {
+			return errors.New("vault: block store record too large")
+		}
+		plen += entryHeader + len(e.Key) + len(e.Value)
 	}
-	body := make([]byte, len(key)+len(value))
-	copy(body, key)
-	copy(body[len(key):], value)
-	hdr := make([]byte, blockHeader)
-	copy(hdr[:4], blockMagic)
-	binary.BigEndian.PutUint32(hdr[4:8], uint32(len(key)))
-	binary.BigEndian.PutUint32(hdr[8:12], uint32(len(value)))
-	binary.BigEndian.PutUint32(hdr[12:16], crc32.ChecksumIEEE(body))
-	rec := append(hdr, body...)
+	if plen > maxBatchBytes {
+		return errors.New("vault: block store batch too large")
+	}
+	payload := make([]byte, 0, plen)
+	var hdr [entryHeader]byte
+	for _, e := range entries {
+		binary.BigEndian.PutUint32(hdr[0:4], uint32(len(e.Key)))
+		binary.BigEndian.PutUint32(hdr[4:8], uint32(len(e.Value)))
+		payload = append(payload, hdr[:]...)
+		payload = append(payload, e.Key...)
+		payload = append(payload, e.Value...)
+	}
+	head := make([]byte, batchHeader)
+	copy(head[:4], batchMagic)
+	binary.BigEndian.PutUint32(head[4:8], uint32(len(entries)))
+	binary.BigEndian.PutUint32(head[8:12], uint32(len(payload)))
+	binary.BigEndian.PutUint32(head[12:16], crc32.ChecksumIEEE(payload))
+	rec := append(head, payload...)
 	if _, err := s.f.WriteAt(rec, s.end); err != nil {
 		return fmt.Errorf("vault: state disk write: %w", err)
 	}
@@ -111,7 +161,9 @@ func (s *blockStore) Put(_ context.Context, key string, value []byte) error {
 		return fmt.Errorf("vault: state disk sync: %w", err)
 	}
 	s.end += int64(len(rec))
-	s.m[key] = append([]byte(nil), value...)
+	for _, e := range entries {
+		s.m[e.Key] = append([]byte(nil), e.Value...)
+	}
 	return nil
 }
 

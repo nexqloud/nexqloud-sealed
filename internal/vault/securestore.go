@@ -35,7 +35,9 @@ type secureStore struct {
 	mu        sync.Mutex
 	seq       uint64
 	root      string
+	prevRoot  string
 	records   map[string]recordMeta
+	pending   *pendingHead
 	anchorURL string
 	client    *http.Client
 	frozen    atomic.Bool
@@ -47,9 +49,20 @@ type recordMeta struct {
 }
 
 type stateManifest struct {
-	Seq     uint64                `json:"seq"`
-	Root    string                `json:"root"`
-	Records map[string]recordMeta `json:"records"`
+	Seq      uint64                `json:"seq"`
+	Root     string                `json:"root"`
+	PrevRoot string                `json:"prev_root,omitempty"`
+	Records  map[string]recordMeta `json:"records"`
+}
+
+// pendingHead is a head whose batch is on disk but not yet published to the
+// anchor; old keeps the committed blobs the batch replaced so reads still see
+// the committed state until the publish lands.
+type pendingHead struct {
+	seq     uint64
+	root    string
+	records map[string]recordMeta
+	old     map[string][]byte
 }
 
 type signedHead struct {
@@ -141,26 +154,8 @@ func (s *secureStore) loadManifest() error {
 	if computeRoot(m.Records) != m.Root {
 		return fmt.Errorf("state manifest: %w", ErrIntegrity)
 	}
-	s.seq, s.root, s.records = m.Seq, m.Root, m.Records
+	s.seq, s.root, s.prevRoot, s.records = m.Seq, m.Root, m.PrevRoot, m.Records
 	return nil
-}
-
-func (s *secureStore) putManifest() error {
-	root := computeRoot(s.records)
-	s.root = root
-	m := stateManifest{Seq: s.seq, Root: root, Records: s.records}
-	plain, err := json.Marshal(m)
-	if err != nil {
-		return err
-	}
-	blob, err := s.sealRecord(manifestStoreKey, plain)
-	if err != nil {
-		return err
-	}
-	if err := s.base.Put(context.Background(), manifestStoreKey, blob); err != nil {
-		return err
-	}
-	return s.publishHead()
 }
 
 func (s *secureStore) anchorMAC(seq uint64, root string) string {
@@ -170,8 +165,8 @@ func (s *secureStore) anchorMAC(seq uint64, root string) string {
 	return hex.EncodeToString(m.Sum(nil))
 }
 
-func (s *secureStore) signHead() (signedHead, error) {
-	return signedHead{Seq: s.seq, Root: s.root, Signature: s.anchorMAC(s.seq, s.root)}, nil
+func (s *secureStore) signHead(seq uint64, root string) (signedHead, error) {
+	return signedHead{Seq: seq, Root: root, Signature: s.anchorMAC(seq, root)}, nil
 }
 
 func (s *secureStore) verifyHead(raw []byte) (signedHead, error) {
@@ -186,11 +181,11 @@ func (s *secureStore) verifyHead(raw []byte) (signedHead, error) {
 	return h, nil
 }
 
-func (s *secureStore) publishHead() error {
+func (s *secureStore) publishHead(seq uint64, root string) error {
 	if s.anchorURL == "" {
 		return nil
 	}
-	h, err := s.signHead()
+	h, err := s.signHead(seq, root)
 	if err != nil {
 		return err
 	}
@@ -247,10 +242,20 @@ func (s *secureStore) checkAnchorOnBoot() error {
 	if err != nil {
 		return fmt.Errorf("state anchor boot check: %w", err)
 	}
-	if h.Seq != s.seq || h.Root != s.root {
-		return fmt.Errorf("state anchor mismatch: vault seq %d != anchor seq %d (rollback refused)", s.seq, h.Seq)
+	if h.Seq == s.seq && h.Root == s.root {
+		return nil
 	}
-	return nil
+	// The disk is exactly one committed save ahead of the anchored state and
+	// says which root it was built from: the crash landed between the disk
+	// batch and the publish. Accept it and publish; anything older or forked
+	// still refuses.
+	if s.seq == h.Seq+1 && s.prevRoot == h.Root {
+		if err := s.publishHead(s.seq, s.root); err != nil {
+			return fmt.Errorf("state anchor head publish: %w", err)
+		}
+		return nil
+	}
+	return fmt.Errorf("state anchor mismatch: vault seq %d != anchor seq %d (rollback refused)", s.seq, h.Seq)
 }
 
 func (s *secureStore) Get(ctx context.Context, key string) ([]byte, error) {
@@ -269,6 +274,15 @@ func (s *secureStore) Get(ctx context.Context, key string) ([]byte, error) {
 		}
 		return nil, err
 	}
+	if s.pending != nil {
+		if p, touched := s.pending.records[key]; touched && p.Hash != meta.Hash {
+			old := s.pending.old[key]
+			if old == nil {
+				return nil, ErrNotFound
+			}
+			raw = old
+		}
+	}
 	plain, err := s.openRecord(key, raw)
 	if err != nil {
 		return nil, fmt.Errorf("state record %s: %w", key, ErrIntegrity)
@@ -281,22 +295,117 @@ func (s *secureStore) Get(ctx context.Context, key string) ([]byte, error) {
 }
 
 func (s *secureStore) Put(ctx context.Context, key string, value []byte) error {
+	return s.PutBatch(ctx, []Entry{{Key: key, Value: value}})
+}
+
+// PutBatch saves every changed entry and the new manifest as one batch, then
+// publishes the head. Memory follows the committed state: an entry only
+// becomes visible after its head is published, and a head left unpublished
+// (disk ahead of anchor) is re-published before any newer save.
+func (s *secureStore) PutBatch(ctx context.Context, entries []Entry) error {
 	if s.frozen.Load() {
 		return ErrFrozen
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	blob, err := s.sealRecord(key, value)
+	if err := s.resolvePending(); err != nil {
+		return err
+	}
+	changed := make([]Entry, 0, len(entries))
+	for _, e := range entries {
+		if s.unchanged(e.Key, e.Value) {
+			continue
+		}
+		changed = append(changed, e)
+	}
+	if len(changed) == 0 {
+		return nil
+	}
+	seq := s.seq + 1
+	records := make(map[string]recordMeta, len(s.records)+len(changed))
+	for k, v := range s.records {
+		records[k] = v
+	}
+	old := make(map[string][]byte, len(changed))
+	batch := make([]Entry, 0, len(changed)+1)
+	for _, e := range changed {
+		if _, ok := old[e.Key]; !ok {
+			raw, err := s.base.Get(ctx, e.Key)
+			if err != nil {
+				raw = nil
+			}
+			old[e.Key] = raw
+		}
+		blob, err := s.sealRecord(e.Key, e.Value)
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(e.Value)
+		records[e.Key] = recordMeta{Seq: seq, Hash: hex.EncodeToString(sum[:])}
+		batch = append(batch, Entry{Key: e.Key, Value: blob})
+	}
+	root := computeRoot(records)
+	m := stateManifest{Seq: seq, Root: root, PrevRoot: s.root, Records: records}
+	plain, err := json.Marshal(m)
 	if err != nil {
 		return err
 	}
-	if err := s.base.Put(ctx, key, blob); err != nil {
+	mb, err := s.sealRecord(manifestStoreKey, plain)
+	if err != nil {
 		return err
 	}
+	batch = append(batch, Entry{Key: manifestStoreKey, Value: mb})
+	if err := s.base.PutBatch(ctx, batch); err != nil {
+		return err
+	}
+	s.pending = &pendingHead{seq: seq, root: root, records: records, old: old}
+	if err := s.publishHead(seq, root); err != nil {
+		return err
+	}
+	s.commitPending()
+	return nil
+}
+
+func (s *secureStore) resolvePending() error {
+	if s.pending == nil {
+		return nil
+	}
+	if err := s.publishHead(s.pending.seq, s.pending.root); err != nil {
+		return err
+	}
+	s.commitPending()
+	return nil
+}
+
+func (s *secureStore) commitPending() {
+	s.seq = s.pending.seq
+	s.root = s.pending.root
+	s.records = s.pending.records
+	s.pending = nil
+}
+
+// unchanged reports whether the committed manifest already holds this exact
+// value and the stored record still opens to it.
+func (s *secureStore) unchanged(key string, value []byte) bool {
+	meta, ok := s.records[key]
+	if !ok {
+		return false
+	}
 	sum := sha256.Sum256(value)
-	s.seq++
-	s.records[key] = recordMeta{Seq: s.seq, Hash: hex.EncodeToString(sum[:])}
-	return s.putManifest()
+	hash := hex.EncodeToString(sum[:])
+	if hash != meta.Hash {
+		return false
+	}
+	raw, err := s.base.Get(context.Background(), key)
+	if err != nil {
+		return false
+	}
+	plain, err := s.openRecord(key, raw)
+	if err != nil {
+		return false
+	}
+	got := sha256.Sum256(plain)
+	return hex.EncodeToString(got[:]) == hash
 }
 
 // HasRecord reports whether the manifest lists a record name, so callers can
