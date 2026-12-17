@@ -3,9 +3,11 @@ package vault
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"testing"
 
 	"nexqloud-sealed/internal/derive/state"
@@ -99,5 +101,76 @@ func TestAccountASeedCannotOpenAccountBBox(t *testing.T) {
 	// And B's wrapped seed must not open under a different chip key.
 	if len(wrappedA) == 0 || len(wrappedB) == 0 {
 		t.Fatal("missing wrapped seeds")
+	}
+}
+
+func TestLockedBoxAcceptsOldWrappedSeedWithStoredSeed(t *testing.T) {
+	t.Setenv("NEXQLOUD_STATE_ANCHOR_URL", "")
+	ctx := context.Background()
+	oldWrap := []byte(testWrapKey)
+	newWrap := []byte("abcdefghijklmnopqrstuvwxyz012345")
+	seed := []byte("01234567890123456789012345678901")
+	payload := SealedKeyPayload{AccountID: "acct1", Service: "api.stripe.com", KeyID: "key_abcdefgh000001", Key: "sk_live_x", Auth: AuthSpec{Kind: "bearer"}}
+	plain, _ := json.Marshal(payload)
+	locked := base64.StdEncoding.EncodeToString(state.Seal(deriveBoxKey(seed, "acct1", "api.stripe.com"), plain))
+	oldWrapped := base64.StdEncoding.EncodeToString(state.Seal(oldWrap, seed))
+	storedWrapped := base64.StdEncoding.EncodeToString(state.Seal(newWrap, seed))
+
+	disk := filepath.Join(t.TempDir(), "state.bin")
+	bs, sec := openSecureDisk(t, disk, newWrap)
+	v := &Vault{store: sec, chipWrapKey: newWrap}
+	if _, _, err := v.ImportLockedBox("acct1", "api.stripe.com", payload.KeyID, locked, oldWrapped); err == nil {
+		t.Fatal("old wrapped seed must be refused when no seed is stored")
+	}
+	if err := sec.Put(ctx, seedStoreKey("acct1"), []byte(storedWrapped)); err != nil {
+		t.Fatal(err)
+	}
+	kid, returned, err := v.ImportLockedBox("acct1", "api.stripe.com", payload.KeyID, locked, oldWrapped)
+	if err != nil {
+		t.Fatalf("import with stored seed: %v", err)
+	}
+	if kid != payload.KeyID || returned != storedWrapped {
+		t.Fatalf("import returned %q/%q, want stored seed %q", kid, returned, storedWrapped)
+	}
+	box, err := v.GetBox("acct1", "api.stripe.com")
+	if err != nil || box.WrappedSeed != storedWrapped {
+		t.Fatalf("box wrapped seed = %q, %v", box.WrappedSeed, err)
+	}
+	end := bs.end
+	_, returned2, err := v.ImportLockedBox("acct1", "api.stripe.com", payload.KeyID, locked, returned)
+	if err != nil {
+		t.Fatalf("round trip: %v", err)
+	}
+	if returned2 != storedWrapped {
+		t.Fatalf("stored seed changed by round trip: %q", returned2)
+	}
+	if bs.end != end {
+		t.Fatalf("round trip appended bytes: %d -> %d", end, bs.end)
+	}
+}
+
+func TestImportLockedBoxDamagedSeedNotPlanted(t *testing.T) {
+	t.Setenv("NEXQLOUD_STATE_ANCHOR_URL", "")
+	ctx := context.Background()
+	wrap := []byte(testWrapKey)
+	base := newMemStore()
+	sec, err := newSecureStore(base, wrap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := []byte("01234567890123456789012345678901")
+	wrapped := base64.StdEncoding.EncodeToString(state.Seal(wrap, seed))
+	payload := SealedKeyPayload{AccountID: "acct1", Service: "api.stripe.com", KeyID: "key_abcdefgh000001", Key: "sk_live_x", Auth: AuthSpec{Kind: "bearer"}}
+	plain, _ := json.Marshal(payload)
+	locked := base64.StdEncoding.EncodeToString(state.Seal(deriveBoxKey(seed, "acct1", "api.stripe.com"), plain))
+	if err := sec.Put(ctx, seedStoreKey("acct1"), []byte(wrapped)); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := base.Get(ctx, seedStoreKey("acct1"))
+	raw[len(raw)-1] ^= 0xff
+	_ = base.Put(ctx, seedStoreKey("acct1"), raw)
+	v := &Vault{store: sec, chipWrapKey: wrap}
+	if _, _, err := v.ImportLockedBox("acct1", "api.stripe.com", payload.KeyID, locked, wrapped); err == nil {
+		t.Fatal("damaged stored seed must be returned as an error, not overwritten")
 	}
 }

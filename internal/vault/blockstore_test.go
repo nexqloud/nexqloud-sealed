@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -69,5 +70,39 @@ func TestBlockStorePersistsAcrossReopenAndRejectsTamper(t *testing.T) {
 	got, err = s4.Get(context.Background(), "box:acct1")
 	if err != nil || string(got) != "locked-box-b" {
 		t.Fatalf("reopen box = %q, %v", got, err)
+	}
+}
+
+func TestDiskErrorRefusesLaterSaves(t *testing.T) {
+	t.Setenv("NEXQLOUD_STATE_ANCHOR_URL", "")
+	ctx := context.Background()
+	wrap := []byte(testWrapKey)
+	disk := filepath.Join(t.TempDir(), "state.bin")
+	bs, s := openSecureDisk(t, disk, wrap)
+	if err := s.Put(ctx, "a", []byte("one")); err != nil {
+		t.Fatal(err)
+	}
+	bs.f.Close()
+	if err := s.Put(ctx, "a", []byte("two")); err == nil {
+		t.Fatal("write on a failed disk must error")
+	}
+	err := s.Put(ctx, "b", []byte("bee"))
+	if err == nil || !strings.Contains(err.Error(), "restart required") {
+		t.Fatalf("later save err = %v, want restart required", err)
+	}
+	if v, err := s.Get(ctx, "a"); err != nil || string(v) != "one" {
+		t.Fatalf("read after disk error = %q, %v", v, err)
+	}
+	if _, _, _, failed, ok := s.diskUsage(); !ok || !failed {
+		t.Fatalf("diskUsage failed = %v ok = %v", failed, ok)
+	}
+	bs2 := mustBlock(t, disk)
+	defer bs2.Close()
+	s2, err := newSecureStore(bs2, wrap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, err := s2.Get(ctx, "a"); err != nil || string(v) != "one" {
+		t.Fatalf("disk state after error = %q, %v", v, err)
 	}
 }
