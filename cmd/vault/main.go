@@ -53,6 +53,7 @@ func main() {
 	controlMux.HandleFunc("/v1/keys", srv.requireReady(requireControlToken(srv.handleKeys)))
 	controlMux.HandleFunc("/v1/rules", srv.requireReady(requireControlToken(srv.handleRules)))
 	controlMux.HandleFunc("/v1/standins", srv.requireReady(requireControlToken(srv.handleStandins)))
+	controlMux.HandleFunc("/v1/standins/replace", srv.requireReady(requireControlToken(srv.handleStandinsReplace)))
 	controlMux.HandleFunc("/v1/agents/blocked", srv.requireReady(requireControlToken(srv.handleAgentBlocked)))
 	controlMux.HandleFunc("/v1/action-challenge", srv.requireReady(requireControlToken(srv.handleActionChallenge)))
 	controlMux.HandleFunc("/v1/approvals", srv.requireReady(requireControlToken(srv.handleApprovals)))
@@ -180,7 +181,7 @@ func requireControlToken(next http.HandlerFunc) http.HandlerFunc {
 func mergeMux(public, control *http.ServeMux) *http.ServeMux {
 	out := http.NewServeMux()
 	out.Handle("/", public)
-	for _, path := range []string{"/v1/keys", "/v1/rules", "/v1/standins", "/v1/agents/blocked", "/v1/action-challenge", "/v1/approvals", "/v1/approvals/decide", "/v1/chipsecrets", "/v1/tls/cert", "/v1/passkeys", "/v1/passkeys/reset", "/v1/handoff/challenge", "/v1/handoff/claim", "/v1/handoff/pull", "/v1/handoff/unfreeze", "/gate"} {
+	for _, path := range []string{"/v1/keys", "/v1/rules", "/v1/standins", "/v1/standins/replace", "/v1/agents/blocked", "/v1/action-challenge", "/v1/approvals", "/v1/approvals/decide", "/v1/chipsecrets", "/v1/tls/cert", "/v1/passkeys", "/v1/passkeys/reset", "/v1/handoff/challenge", "/v1/handoff/claim", "/v1/handoff/pull", "/v1/handoff/unfreeze", "/gate"} {
 		p := path
 		out.HandleFunc(p, func(w http.ResponseWriter, r *http.Request) {
 			control.ServeHTTP(w, r)
@@ -482,10 +483,11 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		status = "ok"
 	}
 	out := map[string]any{"status": status}
-	if used, capacity, full, ok := s.vault.DiskUsage(); ok {
+	if used, capacity, full, failed, ok := s.vault.DiskUsage(); ok {
 		out["disk_used_bytes"] = used
 		out["disk_capacity_bytes"] = capacity
 		out["disk_full"] = full
+		out["disk_failed"] = failed
 	}
 	_ = json.NewEncoder(w).Encode(out)
 }
@@ -546,13 +548,13 @@ func (s *server) handleKeys(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if req.LockedBox != "" || req.WrappedSeed != "" {
-		keyID, err := s.vault.ImportLockedBox(req.AccountID, req.Service, req.KeyID, req.LockedBox, req.WrappedSeed)
+		keyID, storedSeed, err := s.vault.ImportLockedBox(req.AccountID, req.Service, req.KeyID, req.LockedBox, req.WrappedSeed)
 		if err != nil {
 			log.Printf("import locked box: %v", err)
 			http.Error(w, "could not import locked box", http.StatusBadRequest)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]string{"key_id": keyID})
+		_ = json.NewEncoder(w).Encode(map[string]string{"key_id": keyID, "wrapped_seed": storedSeed})
 		return
 	}
 	if req.Ciphertext == "" {
@@ -695,6 +697,49 @@ func (s *server) handleStandins(w http.ResponseWriter, r *http.Request) {
 	if err := s.vault.RegisterStandin(r.Context(), req.StandinKey, req.AccountID, req.RuleID, req.AgentID); err != nil {
 		log.Printf("register standin: %v", err)
 		http.Error(w, "could not register stand-in", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleStandinsReplace registers the new stand-ins for a rule id and retires
+// every other stand-in of that key, all or nothing.
+func (s *server) handleStandinsReplace(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		AccountID string `json:"account_id"`
+		RuleID    string `json:"rule_id"`
+		Standins  []struct {
+			Key     string `json:"key"`
+			AgentID string `json:"agent_id"`
+		} `json:"standins"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if req.AccountID == "" || len(req.Standins) == 0 {
+		http.Error(w, "account_id and standins are required", http.StatusBadRequest)
+		return
+	}
+	keys := make([]vault.StandinKey, 0, len(req.Standins))
+	for _, st := range req.Standins {
+		if strings.TrimSpace(st.Key) == "" {
+			http.Error(w, "stand-in key is required", http.StatusBadRequest)
+			return
+		}
+		keys = append(keys, vault.StandinKey{Key: st.Key, AgentID: st.AgentID})
+	}
+	if err := s.vault.ReplaceStandins(r.Context(), req.AccountID, req.RuleID, keys); err != nil {
+		log.Printf("replace stand-ins: %v", err)
+		if errors.Is(err, vault.ErrStandinRetired) {
+			http.Error(w, "stand-in key retired", http.StatusConflict)
+			return
+		}
+		http.Error(w, "could not replace stand-ins", http.StatusInternalServerError)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

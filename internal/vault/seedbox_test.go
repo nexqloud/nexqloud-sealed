@@ -42,7 +42,7 @@ func TestSealLocksUnderAccountSeedAndImportRestores(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := v2.ImportLockedBox("acct1", "api.stripe.com", keyID, locked, wrapped); err != nil {
+	if _, _, err := v2.ImportLockedBox("acct1", "api.stripe.com", keyID, locked, wrapped); err != nil {
 		t.Fatalf("import: %v", err)
 	}
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -60,7 +60,7 @@ func TestSealLocksUnderAccountSeedAndImportRestores(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := v2.ImportLockedBox("acct1", host, kid3, locked3, wrapped3); err != nil {
+	if _, _, err := v2.ImportLockedBox("acct1", host, kid3, locked3, wrapped3); err != nil {
 		t.Fatal(err)
 	}
 	v2.httpClient = upstream.Client()

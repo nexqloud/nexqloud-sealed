@@ -65,6 +65,7 @@ type pendingHead struct {
 	root    string
 	records map[string]recordMeta
 	old     map[string][]byte
+	deleted map[string]bool
 }
 
 type signedHead struct {
@@ -274,20 +275,28 @@ func (s *secureStore) Get(ctx context.Context, key string) ([]byte, error) {
 		// plaintext bytes happen to exist on the disk.
 		return nil, ErrNotFound
 	}
-	raw, err := s.base.Get(ctx, key)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
+	var raw []byte
+	useOld := false
+	if s.pending != nil {
+		if s.pending.deleted[key] {
+			useOld = true
+		} else if p, touched := s.pending.records[key]; touched && p.Hash != meta.Hash {
+			useOld = true
+		}
+	}
+	if useOld {
+		raw = s.pending.old[key]
+		if raw == nil {
 			return nil, fmt.Errorf("state record %s missing: %w", key, ErrIntegrity)
 		}
-		return nil, err
-	}
-	if s.pending != nil {
-		if p, touched := s.pending.records[key]; touched && p.Hash != meta.Hash {
-			old := s.pending.old[key]
-			if old == nil {
+	} else {
+		var err error
+		raw, err = s.base.Get(ctx, key)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
 				return nil, fmt.Errorf("state record %s missing: %w", key, ErrIntegrity)
 			}
-			raw = old
+			return nil, err
 		}
 	}
 	plain, err := s.openRecord(key, raw)
@@ -364,6 +373,13 @@ func (s *secureStore) put(ctx context.Context, entries []Entry, restricting bool
 	}
 	changed := make([]Entry, 0, len(all))
 	for _, e := range all {
+		if e.Delete {
+			if _, exists := s.records[e.Key]; !exists {
+				continue
+			}
+			changed = append(changed, e)
+			continue
+		}
 		if s.unchanged(e.Key, e.Value) {
 			continue
 		}
@@ -380,6 +396,7 @@ func (s *secureStore) put(ctx context.Context, entries []Entry, restricting bool
 		records[k] = v
 	}
 	old := make(map[string][]byte, len(changed))
+	deleted := map[string]bool{}
 	batch := make([]Entry, 0, len(changed)+1)
 	for _, e := range changed {
 		if _, ok := old[e.Key]; !ok {
@@ -388,6 +405,12 @@ func (s *secureStore) put(ctx context.Context, entries []Entry, restricting bool
 				raw = nil
 			}
 			old[e.Key] = raw
+		}
+		if e.Delete {
+			delete(records, e.Key)
+			deleted[e.Key] = true
+			batch = append(batch, Entry{Key: e.Key, Delete: true, Restricting: restricting})
+			continue
 		}
 		blob, err := s.sealRecord(e.Key, e.Value)
 		if err != nil {
@@ -418,7 +441,7 @@ func (s *secureStore) put(ctx context.Context, entries []Entry, restricting bool
 		s.mu.Unlock()
 		return fail(err)
 	}
-	s.pending = &pendingHead{seq: seq, root: root, records: records, old: old}
+	s.pending = &pendingHead{seq: seq, root: root, records: records, old: old, deleted: deleted}
 	s.mu.Unlock()
 	if err := s.publishHead(seq, root); err != nil {
 		return fail(err)
@@ -454,15 +477,15 @@ func (s *secureStore) commitPendingLocked() {
 	s.pending = nil
 }
 
-func (s *secureStore) diskUsage() (used, capacity int64, full bool, ok bool) {
+func (s *secureStore) diskUsage() (used, capacity int64, full, failed, ok bool) {
 	type statser interface {
-		stats() (int64, int64, bool)
+		stats() (int64, int64, bool, bool)
 	}
 	if st, k := s.base.(statser); k {
-		u, c, f := st.stats()
-		return u, c, f, true
+		u, c, f, bad := st.stats()
+		return u, c, f, bad, true
 	}
-	return 0, 0, false, false
+	return 0, 0, false, false, false
 }
 
 // unchanged reports whether the committed manifest already holds this exact

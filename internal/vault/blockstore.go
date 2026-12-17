@@ -82,6 +82,7 @@ type blockStore struct {
 	reserve  int64
 	live     int64
 	logged80 bool
+	failed   error
 	m        map[string][]byte
 }
 
@@ -147,7 +148,9 @@ func (s *blockStore) open() error {
 	if err := s.replay(best); err != nil {
 		return err
 	}
-	s.maybeCompact()
+	if err := s.maybeCompact(); err != nil {
+		s.fail(err)
+	}
 	return nil
 }
 
@@ -219,9 +222,12 @@ func (s *blockStore) replay(sb superblock) error {
 		if crc32.ChecksumIEEE(payload) != sum {
 			return fmt.Errorf("vault: state disk log corrupt at %d", off)
 		}
-		entries, ok := parseBatch(payload, count)
+		entries, deleted, ok := parseBatch(payload, count)
 		if !ok {
 			return fmt.Errorf("vault: state disk log corrupt at %d", off)
+		}
+		for k := range deleted {
+			delete(s.m, k)
 		}
 		for k, v := range entries {
 			s.m[k] = v
@@ -236,26 +242,34 @@ func (s *blockStore) replay(sb superblock) error {
 	return nil
 }
 
-func parseBatch(payload []byte, count int) (map[string][]byte, bool) {
+func parseBatch(payload []byte, count int) (map[string][]byte, map[string]bool, bool) {
 	out := make(map[string][]byte, count)
+	deleted := map[string]bool{}
 	off := 0
 	for i := 0; i < count; i++ {
 		if off+entryHeader > len(payload) {
-			return nil, false
+			return nil, nil, false
 		}
 		klen := int(binary.BigEndian.Uint32(payload[off : off+4]))
-		vlen := int(binary.BigEndian.Uint32(payload[off+4 : off+8]))
+		rawLen := binary.BigEndian.Uint32(payload[off+4 : off+8])
+		del := rawLen&(1<<31) != 0
+		vlen := int(rawLen &^ (1 << 31))
 		off += entryHeader
 		if klen <= 0 || klen > 1<<20 || vlen < 0 || vlen > 8<<20 || off+klen+vlen > len(payload) {
-			return nil, false
+			return nil, nil, false
 		}
-		out[string(payload[off:off+klen])] = append([]byte(nil), payload[off+klen:off+klen+vlen]...)
+		key := string(payload[off : off+klen])
+		if del {
+			deleted[key] = true
+		} else {
+			out[key] = append([]byte(nil), payload[off+klen:off+klen+vlen]...)
+		}
 		off += klen + vlen
 	}
 	if off != len(payload) {
-		return nil, false
+		return nil, nil, false
 	}
-	return out, true
+	return out, deleted, true
 }
 
 func encodeBatch(entries []Entry) ([]byte, error) {
@@ -267,7 +281,10 @@ func encodeBatch(entries []Entry) ([]byte, error) {
 		if len(e.Key) == 0 || len(e.Key) > 1<<20 || len(e.Value) > 8<<20 {
 			return nil, errors.New("vault: block store record too large")
 		}
-		plen += entryHeader + len(e.Key) + len(e.Value)
+		plen += entryHeader + len(e.Key)
+		if !e.Delete {
+			plen += len(e.Value)
+		}
 	}
 	if plen > maxBatchBytes {
 		return nil, errors.New("vault: block store batch too large")
@@ -275,11 +292,17 @@ func encodeBatch(entries []Entry) ([]byte, error) {
 	payload := make([]byte, 0, plen)
 	var hdr [entryHeader]byte
 	for _, e := range entries {
+		vlen := uint32(len(e.Value))
+		if e.Delete {
+			vlen = 1 << 31
+		}
 		binary.BigEndian.PutUint32(hdr[0:4], uint32(len(e.Key)))
-		binary.BigEndian.PutUint32(hdr[4:8], uint32(len(e.Value)))
+		binary.BigEndian.PutUint32(hdr[4:8], vlen)
 		payload = append(payload, hdr[:]...)
 		payload = append(payload, e.Key...)
-		payload = append(payload, e.Value...)
+		if !e.Delete {
+			payload = append(payload, e.Value...)
+		}
 	}
 	head := make([]byte, batchHeader)
 	copy(head[:4], batchMagic)
@@ -326,6 +349,9 @@ func (s *blockStore) PutBatch(_ context.Context, entries []Entry) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.failed != nil {
+		return fmt.Errorf("vault: state disk failed, restart required: %w", s.failed)
+	}
 	rec, err := encodeBatch(entries)
 	if err != nil {
 		return err
@@ -346,15 +372,15 @@ func (s *blockStore) PutBatch(_ context.Context, entries []Entry) error {
 		return errors.New("vault: state disk full")
 	}
 	if _, err := s.f.WriteAt(rec, s.end); err != nil {
-		return fmt.Errorf("vault: state disk write: %w", err)
+		return s.fail(fmt.Errorf("vault: state disk write: %w", err))
 	}
 	if err := s.f.Sync(); err != nil {
-		return fmt.Errorf("vault: state disk sync: %w", err)
+		return s.fail(fmt.Errorf("vault: state disk sync: %w", err))
 	}
 	newEnd := s.end + int64(len(rec))
 	sb := superblock{gen: s.gen + 1, half: s.active, start: s.start, end: newEnd}
 	if err := s.writeSuperblock(sb); err != nil {
-		return err
+		return s.fail(err)
 	}
 	s.gen = sb.gen
 	s.end = newEnd
@@ -362,12 +388,25 @@ func (s *blockStore) PutBatch(_ context.Context, entries []Entry) error {
 		if old, ok := s.m[e.Key]; ok {
 			s.live -= entryHeader + int64(len(e.Key)+len(old))
 		}
+		if e.Delete {
+			delete(s.m, e.Key)
+			continue
+		}
 		s.m[e.Key] = append([]byte(nil), e.Value...)
 		s.live += entryHeader + int64(len(e.Key)+len(e.Value))
 	}
 	s.logFullness()
-	s.maybeCompact()
+	if err := s.maybeCompact(); err != nil {
+		s.fail(err)
+	}
 	return nil
+}
+
+func (s *blockStore) fail(err error) error {
+	if s.failed == nil {
+		s.failed = err
+	}
+	return fmt.Errorf("vault: state disk failed, restart required: %w", err)
 }
 
 func (s *blockStore) setReserve(n int64) {
@@ -376,17 +415,18 @@ func (s *blockStore) setReserve(n int64) {
 	s.mu.Unlock()
 }
 
-func (s *blockStore) stats() (used, capacity int64, full bool) {
+func (s *blockStore) stats() (used, capacity int64, full, failed bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.statsLocked()
 }
 
-func (s *blockStore) statsLocked() (used, capacity int64, full bool) {
+func (s *blockStore) statsLocked() (used, capacity int64, full, failed bool) {
 	used = s.end - s.start
 	capacity = s.halfSize
 	full = used+s.reserve >= capacity
-	return used, capacity, full
+	failed = s.failed != nil
+	return used, capacity, full, failed
 }
 
 func (s *blockStore) logFullness() {

@@ -1393,7 +1393,7 @@ func TestSingleBatchOperations(t *testing.T) {
 	}
 	bs3 := v3.store.(*secureStore).base.(*blockStore)
 	start3 := bs3.end
-	if _, err := v3.ImportLockedBox("acct2", "api.github.com", keyID2, locked2, wrapped2); err != nil {
+	if _, _, err := v3.ImportLockedBox("acct2", "api.github.com", keyID2, locked2, wrapped2); err != nil {
 		t.Fatal(err)
 	}
 	f, _ := os.OpenFile(disk3, os.O_RDONLY, 0)

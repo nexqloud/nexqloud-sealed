@@ -20,6 +20,7 @@ type Entry struct {
 	Key         string
 	Value       []byte
 	Restricting bool
+	Delete      bool
 }
 
 // Store is the ciphertext-at-rest location the vault reads and writes. The
@@ -64,6 +65,10 @@ func (s *memStore) PutBatch(ctx context.Context, entries []Entry) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, e := range entries {
+		if e.Delete {
+			delete(s.m, e.Key)
+			continue
+		}
 		cp := make([]byte, len(e.Value))
 		copy(cp, e.Value)
 		s.m[e.Key] = cp
@@ -113,6 +118,12 @@ func (s *fileStore) PutBatch(_ context.Context, entries []Entry) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, e := range entries {
+		if e.Delete {
+			if err := os.Remove(s.path(e.Key)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			continue
+		}
 		if err := os.WriteFile(s.path(e.Key), e.Value, 0o600); err != nil {
 			return err
 		}
