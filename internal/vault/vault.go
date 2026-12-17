@@ -313,22 +313,22 @@ func (v *Vault) SealKeyLocked(accountID, service string, envelope []byte, keyID 
 	if err != nil {
 		return "", "", "", err
 	}
-	if err := v.store.Put(context.Background(), boxStoreKey(accountID, service), raw); err != nil {
-		return "", "", "", err
+	entries := []Entry{
+		{Key: boxStoreKey(accountID, service), Value: raw},
+		{Key: keyOwnerKey(keyID), Value: []byte(accountID)},
 	}
-	if err := v.recordGatedHost(context.Background(), service); err != nil {
+	if e, ok, err := v.gatedHostEntry(context.Background(), service); err != nil {
 		return "", "", "", err
-	}
-	if err := v.store.Put(context.Background(), keyOwnerKey(keyID), []byte(accountID)); err != nil {
-		return "", "", "", err
+	} else if ok {
+		entries = append(entries, e)
 	}
 	if strings.TrimSpace(payload.Rules) != "" {
-		if err := v.store.Put(context.Background(), rulesStoreKey(keyID), []byte(payload.Rules)); err != nil {
-			return "", "", "", err
-		}
-		if err := v.store.Put(context.Background(), "rulever:"+keyID, mustJSON(ruleVersionRecord{Version: 0, Rule: payload.Rules})); err != nil {
-			return "", "", "", err
-		}
+		entries = append(entries,
+			Entry{Key: rulesStoreKey(keyID), Value: []byte(payload.Rules)},
+			Entry{Key: "rulever:" + keyID, Value: mustJSON(ruleVersionRecord{Version: 0, Rule: payload.Rules})})
+	}
+	if err := v.store.PutBatch(context.Background(), entries); err != nil {
+		return "", "", "", err
 	}
 	return keyID, locked, rec.WrappedSeed, nil
 }
@@ -616,24 +616,32 @@ func (v *Vault) IsGatedHost(ctx context.Context, host string) bool {
 	return set[host]
 }
 
-func (v *Vault) recordGatedHost(ctx context.Context, host string) error {
+func (v *Vault) gatedHostEntry(ctx context.Context, host string) (Entry, bool, error) {
 	host = strings.ToLower(strings.TrimSpace(host))
 	if host == "" {
-		return nil
+		return Entry{}, false, nil
 	}
 	set := map[string]bool{}
 	if raw, err := v.store.Get(ctx, gatedHostsKey); err == nil {
 		_ = json.Unmarshal(raw, &set)
 	}
 	if set[host] {
-		return nil
+		return Entry{}, false, nil
 	}
 	set[host] = true
 	b, err := json.Marshal(set)
 	if err != nil {
+		return Entry{}, false, err
+	}
+	return Entry{Key: gatedHostsKey, Value: b}, true, nil
+}
+
+func (v *Vault) recordGatedHost(ctx context.Context, host string) error {
+	e, ok, err := v.gatedHostEntry(ctx, host)
+	if err != nil || !ok {
 		return err
 	}
-	return v.store.Put(ctx, gatedHostsKey, b)
+	return v.store.Put(ctx, e.Key, e.Value)
 }
 
 func standinStoreKey(fingerprint string) string {
@@ -671,10 +679,13 @@ func (v *Vault) SetPausedRule(ctx context.Context, ruleID string, rule []byte) e
 	if err != nil || owner == "" {
 		return errors.New("vault: rule id has no sealed key")
 	}
-	if err := v.store.Put(ctx, rulesStoreKey(ruleID), rule); err != nil {
+	if err := v.store.PutBatch(ctx, []Entry{
+		{Key: rulesStoreKey(ruleID), Value: rule},
+		{Key: pauseMarkerKey(ruleID), Value: []byte("1")},
+	}); err != nil {
 		return err
 	}
-	return v.store.Put(ctx, pauseMarkerKey(ruleID), []byte("1"))
+	return nil
 }
 
 func pauseMarkerKey(ruleID string) string { return "pausemarker:" + ruleID }
