@@ -346,13 +346,13 @@ func (s *server) handlePasskeys(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		AccountID          string          `json:"account_id"`
-		Passkey            vault.Passkey   `json:"passkey"`
-		Assertion          vault.Assertion `json:"assertion"`
-		Nonce              string          `json:"nonce"`
-		RecoveryCodeHash   string          `json:"recovery_code_hash"`
-		NewRecoveryHash    string          `json:"new_recovery_code_hash"`
-		NewPasskeys        []vault.Passkey `json:"new_passkeys"`
+		AccountID        string          `json:"account_id"`
+		Passkey          vault.Passkey   `json:"passkey"`
+		Assertion        vault.Assertion `json:"assertion"`
+		Nonce            string          `json:"nonce"`
+		RecoveryCodeHash string          `json:"recovery_code_hash"`
+		NewRecoveryHash  string          `json:"new_recovery_code_hash"`
+		NewPasskeys      []vault.Passkey `json:"new_passkeys"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
@@ -481,7 +481,13 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if s.ready.Load() {
 		status = "ok"
 	}
-	_ = json.NewEncoder(w).Encode(map[string]string{"status": status})
+	out := map[string]any{"status": status}
+	if used, capacity, full, ok := s.vault.DiskUsage(); ok {
+		out["disk_used_bytes"] = used
+		out["disk_capacity_bytes"] = capacity
+		out["disk_full"] = full
+	}
+	_ = json.NewEncoder(w).Encode(out)
 }
 
 func (s *server) requireReady(next http.HandlerFunc) http.HandlerFunc {
@@ -590,8 +596,8 @@ func (s *server) handleRules(w http.ResponseWriter, r *http.Request) {
 		RuleID    string `json:"rule_id"`
 		Rule      string `json:"rule"`
 		RuleProof *struct {
-			Version   int              `json:"version"`
-			Assertion vault.Assertion  `json:"assertion"`
+			Version   int             `json:"version"`
+			Assertion vault.Assertion `json:"assertion"`
 		} `json:"rule_proof"`
 		Version   int             `json:"version"`
 		Assertion vault.Assertion `json:"assertion"`
@@ -635,6 +641,13 @@ func (s *server) handleRules(w http.ResponseWriter, r *http.Request) {
 			// operator can always stop calls without a passkey. It does not
 			// advance the signed rule version, so resuming still needs one.
 			if err := s.vault.SetPausedRule(r.Context(), ruleID, []byte(req.Rule)); err != nil {
+				if errors.Is(err, vault.ErrNotSaved) {
+					log.Printf("pause rule active, not saved yet: %v", err)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusAccepted)
+					_ = json.NewEncoder(w).Encode(map[string]string{"status": "active, not saved yet"})
+					return
+				}
 				log.Printf("pause rule refused: %v", err)
 				http.Error(w, err.Error(), http.StatusForbidden)
 				return
@@ -716,6 +729,13 @@ func (s *server) handleAgentBlocked(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.vault.SetAgentBlocked(r.Context(), req.AccountID, req.AgentID, req.Blocked); err != nil {
+		if errors.Is(err, vault.ErrNotSaved) {
+			log.Printf("agent block active, not saved yet: %v", err)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "active, not saved yet"})
+			return
+		}
 		log.Printf("set agent blocked: %v", err)
 		http.Error(w, "could not set agent blocked", http.StatusInternalServerError)
 		return
