@@ -2,7 +2,6 @@ package vault
 
 import (
 	"bytes"
-	"errors"
 	"context"
 	"crypto/ecdh"
 	"crypto/ed25519"
@@ -11,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -55,10 +55,10 @@ func currentBuildRelease() uint64 {
 }
 
 type Vault struct {
-	signPriv     ed25519.PrivateKey
-	signPub      ed25519.PublicKey
-	sealPriv     *ecdh.PrivateKey
-	chipWrapKey  []byte
+	signPriv       ed25519.PrivateKey
+	signPub        ed25519.PublicKey
+	sealPriv       *ecdh.PrivateKey
+	chipWrapKey    []byte
 	measurementHex string
 
 	httpClient *http.Client
@@ -68,7 +68,7 @@ type Vault struct {
 	ingestToken  string
 	ingestClient *http.Client
 
-	store Store
+	store          Store
 	strictEnvelope bool
 
 	approvalMu    sync.Mutex
@@ -220,7 +220,6 @@ func (v *Vault) Frozen() bool {
 	return false
 }
 
-
 // SealKey stores the customer's envelope as-is, keyed by account and service.
 // The envelope is already ciphertext sealed to this vault's public key; only the
 // vault's private half opens it, and the vault decrypts it only on a swap.
@@ -304,7 +303,8 @@ func (v *Vault) SealKeyLocked(accountID, service string, envelope []byte, keyID 
 			return "", "", "", fmt.Errorf("vault: sealed rules: %w", perr)
 		}
 	}
-	if err := v.pinPasskeysFromEnvelope(accountID, payload.Passkeys, payload.RecoveryHash); err != nil {
+	pinEntries, err := v.pinPasskeysFromEnvelope(accountID, payload.Passkeys, payload.RecoveryHash)
+	if err != nil {
 		return "", "", "", err
 	}
 	locked := base64.StdEncoding.EncodeToString(state.Seal(boxKey, plaintext))
@@ -313,10 +313,10 @@ func (v *Vault) SealKeyLocked(accountID, service string, envelope []byte, keyID 
 	if err != nil {
 		return "", "", "", err
 	}
-	entries := []Entry{
-		{Key: boxStoreKey(accountID, service), Value: raw},
-		{Key: keyOwnerKey(keyID), Value: []byte(accountID)},
-	}
+	entries := append(pinEntries,
+		Entry{Key: boxStoreKey(accountID, service), Value: raw},
+		Entry{Key: keyOwnerKey(keyID), Value: []byte(accountID)},
+	)
 	if e, ok, err := v.gatedHostEntry(context.Background(), service); err != nil {
 		return "", "", "", err
 	} else if ok {
@@ -385,20 +385,21 @@ func (v *Vault) ImportLockedBox(accountID, service, keyID, lockedBox, wrappedSee
 	if err != nil {
 		return "", err
 	}
-	if err := v.store.Put(context.Background(), boxStoreKey(accountID, service), raw); err != nil {
-		return "", err
-	}
-	if err := v.store.Put(context.Background(), keyOwnerKey(keyID), []byte(payload.AccountID)); err != nil {
-		return "", err
-	}
 	// Never overwrite a seed this vault already holds (e.g. after handoff); only
 	// plant the carried wrap when the store has none.
-	if _, err := v.store.Get(context.Background(), seedStoreKey(accountID)); err != nil {
-		if err := v.store.Put(context.Background(), seedStoreKey(accountID), []byte(wrappedSeed)); err != nil {
-			return "", err
-		}
+	entries := []Entry{
+		{Key: boxStoreKey(accountID, service), Value: raw},
+		{Key: keyOwnerKey(keyID), Value: []byte(payload.AccountID)},
 	}
-	if err := v.recordGatedHost(context.Background(), service); err != nil {
+	if _, err := v.store.Get(context.Background(), seedStoreKey(accountID)); err != nil {
+		entries = append(entries, Entry{Key: seedStoreKey(accountID), Value: []byte(wrappedSeed)})
+	}
+	if e, ok, err := v.gatedHostEntry(context.Background(), service); err != nil {
+		return "", err
+	} else if ok {
+		entries = append(entries, e)
+	}
+	if err := v.store.PutBatch(context.Background(), entries); err != nil {
 		return "", err
 	}
 	return keyID, nil
@@ -679,13 +680,20 @@ func (v *Vault) SetPausedRule(ctx context.Context, ruleID string, rule []byte) e
 	if err != nil || owner == "" {
 		return errors.New("vault: rule id has no sealed key")
 	}
-	if err := v.store.PutBatch(ctx, []Entry{
+	if err := v.store.PutRestricting(ctx, []Entry{
 		{Key: rulesStoreKey(ruleID), Value: rule},
 		{Key: pauseMarkerKey(ruleID), Value: []byte("1")},
 	}); err != nil {
 		return err
 	}
 	return nil
+}
+
+func (v *Vault) DiskUsage() (used, capacity int64, full, ok bool) {
+	if s, isSecure := v.store.(*secureStore); isSecure {
+		return s.diskUsage()
+	}
+	return 0, 0, false, false
 }
 
 func pauseMarkerKey(ruleID string) string { return "pausemarker:" + ruleID }
@@ -767,22 +775,18 @@ func (v *Vault) SetSignedRule(ctx context.Context, accountID, ruleID, rule strin
 	if err := v.VerifySignedRule(owner, ruleID, rule, version, assertion); err != nil {
 		return err
 	}
-	if err := v.store.Put(ctx, rulesStoreKey(ruleID), []byte(rule)); err != nil {
-		return err
+	entries := []Entry{
+		{Key: rulesStoreKey(ruleID), Value: []byte(rule)},
 	}
 	b, err := json.Marshal(ruleVersionRecord{Version: version, Rule: rule})
 	if err != nil {
 		return err
 	}
-	if err := v.store.Put(ctx, "rulever:"+ruleID, b); err != nil {
-		return err
-	}
+	entries = append(entries, Entry{Key: "rulever:" + ruleID, Value: b})
 	if v.rulePaused(ruleID) {
-		if err := v.store.Put(ctx, pauseMarkerKey(ruleID), []byte("0")); err != nil {
-			return err
-		}
+		entries = append(entries, Entry{Key: pauseMarkerKey(ruleID), Value: []byte("0")})
 	}
-	return nil
+	return v.store.PutBatch(ctx, entries)
 }
 
 // GetRule loads the account's active rule set.
@@ -850,7 +854,11 @@ func (v *Vault) SetAgentBlocked(ctx context.Context, accountID, agentID string, 
 	if blocked {
 		val = "1"
 	}
-	return v.store.Put(ctx, blockedKey(accountID, agentID), []byte(val))
+	e := Entry{Key: blockedKey(accountID, agentID), Value: []byte(val)}
+	if blocked {
+		return v.store.PutRestricting(ctx, []Entry{e})
+	}
+	return v.store.PutBatch(ctx, []Entry{e})
 }
 
 // AgentBlocked reports whether the agent is blocked for this account.

@@ -169,10 +169,22 @@ func (v *Vault) ResolveHold(ctx context.Context, accountID, ruleID, service, met
 		CreatedAt:   now,
 		ExpiresAt:   now.Add(approvalTTL),
 	}
-	if err := v.saveApproval(ctx, ap); err != nil {
+	apRaw, err := json.Marshal(ap)
+	if err != nil {
 		return "", Approval{}, err
 	}
-	if err := v.saveApprovalIDs(ctx, accountID, append(ids, ap.ID)); err != nil {
+	ids = append(ids, ap.ID)
+	if len(ids) > maxApprovalsShown {
+		ids = ids[len(ids)-maxApprovalsShown:]
+	}
+	idxRaw, err := json.Marshal(ids)
+	if err != nil {
+		return "", Approval{}, err
+	}
+	if err := v.store.PutBatch(ctx, []Entry{
+		{Key: approvalStoreKey(ap.AccountID + "\x00" + ap.ID), Value: apRaw},
+		{Key: approvalsIndexKey(accountID), Value: idxRaw},
+	}); err != nil {
 		return "", Approval{}, err
 	}
 	return ApprovalWaiting, ap, nil

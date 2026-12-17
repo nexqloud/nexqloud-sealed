@@ -37,10 +37,10 @@ type Passkey struct {
 }
 
 type Assertion struct {
-	CredentialID     string `json:"credential_id"`
+	CredentialID      string `json:"credential_id"`
 	AuthenticatorData string `json:"authenticator_data"`
-	ClientDataJSON   string `json:"client_data_json"`
-	Signature        string `json:"signature"`
+	ClientDataJSON    string `json:"client_data_json"`
+	Signature         string `json:"signature"`
 }
 
 func passkeyStoreKey(accountID string) string { return "passkeys:" + accountID }
@@ -110,18 +110,26 @@ func (v *Vault) loadPasskeys(accountID string) ([]Passkey, error) {
 	return list, nil
 }
 
-func (v *Vault) savePasskeys(accountID string, list []Passkey) error {
+func (v *Vault) passkeyEntry(accountID string, list []Passkey) (Entry, error) {
 	seed, _, err := v.loadOrCreateSeed(accountID)
 	if err != nil {
-		return err
+		return Entry{}, err
 	}
 	defer state.Zeroize(seed)
 	plaintext, err := json.Marshal(list)
 	if err != nil {
-		return err
+		return Entry{}, err
 	}
 	wrapped := state.Seal(derivePasskeyKey(seed, accountID), plaintext)
-	return v.store.Put(contextBg(), passkeyStoreKey(accountID), []byte(base64.StdEncoding.EncodeToString(wrapped)))
+	return Entry{Key: passkeyStoreKey(accountID), Value: []byte(base64.StdEncoding.EncodeToString(wrapped))}, nil
+}
+
+func (v *Vault) savePasskeys(accountID string, list []Passkey) error {
+	e, err := v.passkeyEntry(accountID, list)
+	if err != nil {
+		return err
+	}
+	return v.store.Put(contextBg(), e.Key, e.Value)
 }
 
 func accountMetaKey(accountID string) string { return "passkeymeta:" + accountID }
@@ -130,9 +138,14 @@ type accountMeta struct {
 	Required bool `json:"required"`
 }
 
-func (v *Vault) savePasskeyMeta(accountID string, required bool) error {
+func passkeyMetaEntry(accountID string, required bool) Entry {
 	b, _ := json.Marshal(accountMeta{Required: required})
-	return v.store.Put(contextBg(), accountMetaKey(accountID), b)
+	return Entry{Key: accountMetaKey(accountID), Value: b}
+}
+
+func (v *Vault) savePasskeyMeta(accountID string, required bool) error {
+	e := passkeyMetaEntry(accountID, required)
+	return v.store.Put(contextBg(), e.Key, e.Value)
 }
 
 // HasPasskeys reports whether the account has passkey enforcement enabled.
@@ -189,36 +202,38 @@ func validRecoveryHash(h string) bool {
 	return err == nil
 }
 
-func (v *Vault) pinPasskeysFromEnvelope(accountID string, passkeys []Passkey, recoveryHash string) error {
+func (v *Vault) pinPasskeysFromEnvelope(accountID string, passkeys []Passkey, recoveryHash string) ([]Entry, error) {
 	if len(passkeys) == 0 {
 		if recoveryHash != "" {
-			return errors.New("vault: a recovery code requires a passkey at setup")
+			return nil, errors.New("vault: a recovery code requires a passkey at setup")
 		}
 		if v.strictEnvelope && !v.HasPasskeys(accountID) {
-			return errors.New("vault: production requires the first key to set up a passkey")
+			return nil, errors.New("vault: production requires the first key to set up a passkey")
 		}
-		return nil
+		return nil, nil
 	}
 	existing, err := v.loadPasskeys(accountID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(existing) > 0 {
-		return errors.New("vault: account already has passkeys; add more with a signed assertion")
+		return nil, errors.New("vault: account already has passkeys; add more with a signed assertion")
 	}
 	if err := validPasskeys(passkeys); err != nil {
-		return err
+		return nil, err
 	}
 	if !validRecoveryHash(recoveryHash) {
-		return errors.New("vault: a recovery code hash is required at setup")
+		return nil, errors.New("vault: a recovery code hash is required at setup")
 	}
-	if err := v.savePasskeys(accountID, passkeys); err != nil {
-		return err
+	pe, err := v.passkeyEntry(accountID, passkeys)
+	if err != nil {
+		return nil, err
 	}
-	if err := v.savePasskeyMeta(accountID, true); err != nil {
-		return err
+	re, err := v.recoveryEntry(accountID, recoveryHash)
+	if err != nil {
+		return nil, err
 	}
-	return v.saveRecoveryHash(accountID, recoveryHash)
+	return []Entry{pe, passkeyMetaEntry(accountID, true), re}, nil
 }
 
 func recoveryStoreKey(accountID string) string { return "recovery:" + accountID }
@@ -244,14 +259,22 @@ func (v *Vault) loadRecoveryHash(accountID string) (string, error) {
 	return string(plaintext), nil
 }
 
-func (v *Vault) saveRecoveryHash(accountID, hash string) error {
+func (v *Vault) recoveryEntry(accountID, hash string) (Entry, error) {
 	seed, _, err := v.loadOrCreateSeed(accountID)
 	if err != nil {
-		return err
+		return Entry{}, err
 	}
 	defer state.Zeroize(seed)
 	wrapped := state.Seal(deriveBoxKey(seed, accountID, "--recovery--"), []byte(hash))
-	return v.store.Put(contextBg(), recoveryStoreKey(accountID), []byte(base64.StdEncoding.EncodeToString(wrapped)))
+	return Entry{Key: recoveryStoreKey(accountID), Value: []byte(base64.StdEncoding.EncodeToString(wrapped))}, nil
+}
+
+func (v *Vault) saveRecoveryHash(accountID, hash string) error {
+	e, err := v.recoveryEntry(accountID, hash)
+	if err != nil {
+		return err
+	}
+	return v.store.Put(contextBg(), e.Key, e.Value)
 }
 
 // ListPasskeys returns the account's stored passkeys (public metadata only).
@@ -263,16 +286,15 @@ func (v *Vault) ListPasskeys(accountID string) ([]Passkey, error) {
 // for development recovery when every passkey was lost before recovery codes
 // existed; the HTTP surface requires NEXQLOUD_ALLOW_PASSKEY_RESET=1.
 func (v *Vault) ClearPasskeys(accountID string) error {
-	if err := v.savePasskeys(accountID, nil); err != nil {
+	pe, err := v.passkeyEntry(accountID, nil)
+	if err != nil {
 		return err
 	}
-	if err := v.savePasskeyMeta(accountID, false); err != nil {
+	re, err := v.recoveryEntry(accountID, "")
+	if err != nil {
 		return err
 	}
-	if err := v.saveRecoveryHash(accountID, ""); err != nil {
-		return err
-	}
-	return nil
+	return v.store.PutBatch(contextBg(), []Entry{pe, passkeyMetaEntry(accountID, false), re})
 }
 
 // ResetPasskeysWithRecovery replaces the account's passkeys and recovery code
@@ -291,13 +313,15 @@ func (v *Vault) ResetPasskeysWithRecovery(accountID string, passkeys []Passkey, 
 	if !hmacEqual([]byte(stored), []byte(codeHash)) {
 		return errors.New("vault: recovery code does not match")
 	}
-	if err := v.savePasskeys(accountID, passkeys); err != nil {
+	pe, err := v.passkeyEntry(accountID, passkeys)
+	if err != nil {
 		return err
 	}
-	if err := v.savePasskeyMeta(accountID, true); err != nil {
+	re, err := v.recoveryEntry(accountID, newCodeHash)
+	if err != nil {
 		return err
 	}
-	return v.saveRecoveryHash(accountID, newCodeHash)
+	return v.store.PutBatch(contextBg(), []Entry{pe, passkeyMetaEntry(accountID, true), re})
 }
 
 // AddPasskey adds or replaces a passkey after verifying an assertion from an
@@ -696,10 +720,11 @@ func (v *Vault) verifyAssertion(accountID string, expectedChallenge []byte, a As
 		return errors.New("vault: passkey assertion already used")
 	}
 	list[idx].SignCount = signCount
-	if err := v.savePasskeys(accountID, list); err != nil {
+	pe, err := v.passkeyEntry(accountID, list)
+	if err != nil {
 		return err
 	}
-	return v.store.Put(contextBg(), usedKey, []byte("1"))
+	return v.store.PutBatch(contextBg(), []Entry{pe, {Key: usedKey, Value: []byte("1")}})
 }
 
 func hmacEqual(a, b []byte) bool {

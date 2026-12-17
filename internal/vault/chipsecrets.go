@@ -24,11 +24,11 @@ import (
 // under a chip-derived key. The public cert / CSR is plaintext by nature.
 
 const (
-	gateSecretCAKey  = "gateca:key"
-	gateSecretCACert = "gateca:cert"
-	gateSecretTLSKey = "tls:key"
+	gateSecretCAKey   = "gateca:key"
+	gateSecretCACert  = "gateca:cert"
+	gateSecretTLSKey  = "tls:key"
 	gateSecretTLSCert = "tls:cert"
-	gateSecretTLSCSR = "tls:csr"
+	gateSecretTLSCSR  = "tls:csr"
 )
 
 // ChipSecrets is the wrapped-at-rest (and public-cert) view the control plane
@@ -78,12 +78,7 @@ func (v *Vault) EnsureChipSecrets(dnsNames []string) (ChipSecrets, error) {
 		return ChipSecrets{}, err
 	}
 	caCertPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
-	if err := v.store.Put(contextBg(), gateSecretCACert, caCertPEM); err != nil {
-		return ChipSecrets{}, err
-	}
-	if err := v.store.Put(contextBg(), gateSecretCAKey, []byte(base64.StdEncoding.EncodeToString(state.Seal(wrapKey, caKeyDER)))); err != nil {
-		return ChipSecrets{}, err
-	}
+	caKeyPEM := []byte(base64.StdEncoding.EncodeToString(state.Seal(wrapKey, caKeyDER)))
 
 	tlsKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -102,10 +97,12 @@ func (v *Vault) EnsureChipSecrets(dnsNames []string) (ChipSecrets, error) {
 		return ChipSecrets{}, err
 	}
 	csrPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})
-	if err := v.store.Put(contextBg(), gateSecretTLSKey, []byte(base64.StdEncoding.EncodeToString(state.Seal(wrapKey, tlsKeyDER)))); err != nil {
-		return ChipSecrets{}, err
-	}
-	if err := v.store.Put(contextBg(), gateSecretTLSCSR, csrPEM); err != nil {
+	if err := v.store.PutBatch(contextBg(), []Entry{
+		{Key: gateSecretCACert, Value: caCertPEM},
+		{Key: gateSecretCAKey, Value: caKeyPEM},
+		{Key: gateSecretTLSKey, Value: []byte(base64.StdEncoding.EncodeToString(state.Seal(wrapKey, tlsKeyDER)))},
+		{Key: gateSecretTLSCSR, Value: csrPEM},
+	}); err != nil {
 		return ChipSecrets{}, err
 	}
 	return v.ChipSecrets(), nil
@@ -145,7 +142,8 @@ func (v *Vault) ImportChipSecrets(sec ChipSecrets) error {
 	if err != nil {
 		return err
 	}
-	putKey := func(storeKey, wrapped string) error {
+	var entries []Entry
+	addKey := func(storeKey, wrapped string) error {
 		wrapped = strings.TrimSpace(wrapped)
 		if wrapped == "" {
 			return nil
@@ -157,27 +155,24 @@ func (v *Vault) ImportChipSecrets(sec ChipSecrets) error {
 		if _, err := state.Open(wrapKey, raw); err != nil {
 			return fmt.Errorf("wrapped key does not open under this chip: %w", err)
 		}
-		return v.store.Put(contextBg(), storeKey, []byte(wrapped))
+		entries = append(entries, Entry{Key: storeKey, Value: []byte(wrapped)})
+		return nil
 	}
-	if err := putKey(gateSecretCAKey, sec.GateCAWrappedKey); err != nil {
+	if err := addKey(gateSecretCAKey, sec.GateCAWrappedKey); err != nil {
 		return err
 	}
-	if err := putKey(gateSecretTLSKey, sec.TLSWrappedKey); err != nil {
+	if err := addKey(gateSecretTLSKey, sec.TLSWrappedKey); err != nil {
 		return err
 	}
-	putPEM := func(storeKey, pemStr string) error {
-		if strings.TrimSpace(pemStr) == "" {
-			return nil
+	addPEM := func(storeKey, pemStr string) {
+		if strings.TrimSpace(pemStr) != "" {
+			entries = append(entries, Entry{Key: storeKey, Value: []byte(pemStr)})
 		}
-		return v.store.Put(contextBg(), storeKey, []byte(pemStr))
 	}
-	if err := putPEM(gateSecretCACert, sec.GateCACertPEM); err != nil {
-		return err
-	}
-	if err := putPEM(gateSecretTLSCert, sec.TLSCertPEM); err != nil {
-		return err
-	}
-	return putPEM(gateSecretTLSCSR, sec.TLSCSRPEM)
+	addPEM(gateSecretCACert, sec.GateCACertPEM)
+	addPEM(gateSecretTLSCert, sec.TLSCertPEM)
+	addPEM(gateSecretTLSCSR, sec.TLSCSRPEM)
+	return v.store.PutBatch(contextBg(), entries)
 }
 
 // SetTLSCert attaches a signed TLS certificate to the chip-held TLS key.
@@ -309,25 +304,21 @@ func (v *Vault) importRawGateSecrets(keys map[string][]byte, certs ChipSecrets) 
 	if err != nil {
 		return err
 	}
-	put := func(storeKey string, raw []byte) error {
-		if len(raw) == 0 {
-			return nil
-		}
-		return v.store.Put(contextBg(), storeKey, []byte(base64.StdEncoding.EncodeToString(state.Seal(wrapKey, raw))))
-	}
-	if raw := keys["gateca"]; len(raw) > 0 {
-		if err := put(gateSecretCAKey, raw); err != nil {
-			return err
+	var entries []Entry
+	add := func(storeKey string, raw []byte) {
+		if len(raw) > 0 {
+			entries = append(entries, Entry{Key: storeKey, Value: []byte(base64.StdEncoding.EncodeToString(state.Seal(wrapKey, raw)))})
 		}
 	}
-	if raw := keys["tls"]; len(raw) > 0 {
-		if err := put(gateSecretTLSKey, raw); err != nil {
-			return err
+	add(gateSecretCAKey, keys["gateca"])
+	add(gateSecretTLSKey, keys["tls"])
+	addPEM := func(storeKey, pemStr string) {
+		if strings.TrimSpace(pemStr) != "" {
+			entries = append(entries, Entry{Key: storeKey, Value: []byte(pemStr)})
 		}
 	}
-	return v.ImportChipSecrets(ChipSecrets{
-		GateCACertPEM: certs.GateCACertPEM,
-		TLSCertPEM:    certs.TLSCertPEM,
-		TLSCSRPEM:     certs.TLSCSRPEM,
-	})
+	addPEM(gateSecretCACert, certs.GateCACertPEM)
+	addPEM(gateSecretTLSCert, certs.TLSCertPEM)
+	addPEM(gateSecretTLSCSR, certs.TLSCSRPEM)
+	return v.store.PutBatch(contextBg(), entries)
 }
