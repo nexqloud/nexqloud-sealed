@@ -73,6 +73,7 @@ type Vault struct {
 
 	approvalMu    sync.Mutex
 	actionMu      sync.Mutex
+	standinMu     sync.Mutex
 	handoffNonces *handoffChallenges
 
 	bootNonce     []byte
@@ -851,6 +852,8 @@ type StandinKey struct {
 // other stand-in of the same account and rule id, with a tombstone for each
 // removed one, in a single batch.
 func (v *Vault) ReplaceStandins(ctx context.Context, accountID, ruleID string, keys []StandinKey) error {
+	v.standinMu.Lock()
+	defer v.standinMu.Unlock()
 	if accountID == "" {
 		return errors.New("vault: account id is required")
 	}
@@ -953,6 +956,8 @@ func (v *Vault) LookupStandin(ctx context.Context, standin string) (StandinRecor
 // RegisterStandin records a stand-in key's fingerprint -> (account, rule set, agent).
 // RuleID defaults to the account, which is how pre-secret rule sets were keyed.
 func (v *Vault) RegisterStandin(ctx context.Context, standin, accountID, ruleID string, agentID ...string) error {
+	v.standinMu.Lock()
+	defer v.standinMu.Unlock()
 	if ruleID == "" {
 		ruleID = accountID
 	}
