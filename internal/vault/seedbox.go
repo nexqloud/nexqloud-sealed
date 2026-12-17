@@ -57,31 +57,42 @@ func (v *Vault) loadOrCreateSeed(accountID string) ([]byte, []byte, error) {
 		return nil, nil, err
 	}
 	wrapped := state.Seal(v.chipWrapKey, seed)
-	if err := v.store.Put(context.Background(), seedStoreKey(accountID), []byte(base64.StdEncoding.EncodeToString(wrapped))); err != nil {
+	entries := []Entry{{Key: seedStoreKey(accountID), Value: []byte(base64.StdEncoding.EncodeToString(wrapped))}}
+	if e, ok, err := v.seedIndexEntry(accountID); err != nil {
 		return nil, nil, err
+	} else if ok {
+		entries = append(entries, e)
 	}
-	if err := v.addSeedIndex(accountID); err != nil {
+	if err := v.store.PutBatch(context.Background(), entries); err != nil {
 		return nil, nil, err
 	}
 	return seed, wrapped, nil
 }
 
-func (v *Vault) addSeedIndex(accountID string) error {
+func (v *Vault) seedIndexEntry(accountID string) (Entry, bool, error) {
 	var accounts []string
 	if raw, err := v.store.Get(context.Background(), seedIndexKey); err == nil {
 		_ = json.Unmarshal(raw, &accounts)
 	}
 	for _, a := range accounts {
 		if a == accountID {
-			return nil
+			return Entry{}, false, nil
 		}
 	}
 	accounts = append(accounts, accountID)
 	b, err := json.Marshal(accounts)
 	if err != nil {
+		return Entry{}, false, err
+	}
+	return Entry{Key: seedIndexKey, Value: b}, true, nil
+}
+
+func (v *Vault) addSeedIndex(accountID string) error {
+	e, ok, err := v.seedIndexEntry(accountID)
+	if err != nil || !ok {
 		return err
 	}
-	return v.store.Put(context.Background(), seedIndexKey, b)
+	return v.store.Put(context.Background(), e.Key, e.Value)
 }
 
 // listAccountSeeds opens every account seed the vault holds (for handoff).
@@ -112,8 +123,11 @@ func (v *Vault) storeRawSeed(accountID string, seed []byte) error {
 		return fmt.Errorf("seed for %s is not 32 bytes", accountID)
 	}
 	wrapped := state.Seal(v.chipWrapKey, seed)
-	if err := v.store.Put(context.Background(), seedStoreKey(accountID), []byte(base64.StdEncoding.EncodeToString(wrapped))); err != nil {
+	entries := []Entry{{Key: seedStoreKey(accountID), Value: []byte(base64.StdEncoding.EncodeToString(wrapped))}}
+	if e, ok, err := v.seedIndexEntry(accountID); err != nil {
 		return err
+	} else if ok {
+		entries = append(entries, e)
 	}
-	return v.addSeedIndex(accountID)
+	return v.store.PutBatch(context.Background(), entries)
 }

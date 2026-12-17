@@ -40,9 +40,9 @@ type HandoffResponse struct {
 	Passkeys      map[string][]Passkey `json:"passkeys,omitempty"`
 	State         map[string]string    `json:"state,omitempty"`
 	GateSecrets   map[string]string    `json:"gate_secrets"`
-	GateCACertPEM string            `json:"gate_ca_cert_pem"`
-	TLSCertPEM    string            `json:"tls_cert_pem"`
-	TLSCSRPEM     string            `json:"tls_csr_pem"`
+	GateCACertPEM string               `json:"gate_ca_cert_pem"`
+	TLSCertPEM    string               `json:"tls_cert_pem"`
+	TLSCSRPEM     string               `json:"tls_csr_pem"`
 }
 
 // Verification hooks (overridable in tests; defaults use the real verifiers).
@@ -344,6 +344,14 @@ func (v *Vault) PullHandoff(ctx context.Context, oldURL, controlToken, manifest 
 		val, uerr := UnwrapKey(v.sealPriv, raw)
 		if uerr != nil {
 			return fmt.Errorf("handoff: open state %s: %w", key, uerr)
+		}
+		if fp, isStandin := strings.CutPrefix(key, "standin:"); isStandin {
+			if _, tombstoned := resp.State[forgottenStandinKey(fp)]; tombstoned {
+				continue
+			}
+			if _, terr := v.store.Get(ctx, forgottenStandinKey(fp)); terr == nil {
+				continue
+			}
 		}
 		if perr := v.store.Put(ctx, key, val); perr != nil {
 			return fmt.Errorf("handoff: store state %s: %w", key, perr)

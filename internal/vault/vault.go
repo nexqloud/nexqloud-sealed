@@ -2,7 +2,6 @@ package vault
 
 import (
 	"bytes"
-	"errors"
 	"context"
 	"crypto/ecdh"
 	"crypto/ed25519"
@@ -11,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -55,10 +55,10 @@ func currentBuildRelease() uint64 {
 }
 
 type Vault struct {
-	signPriv     ed25519.PrivateKey
-	signPub      ed25519.PublicKey
-	sealPriv     *ecdh.PrivateKey
-	chipWrapKey  []byte
+	signPriv       ed25519.PrivateKey
+	signPub        ed25519.PublicKey
+	sealPriv       *ecdh.PrivateKey
+	chipWrapKey    []byte
 	measurementHex string
 
 	httpClient *http.Client
@@ -68,11 +68,12 @@ type Vault struct {
 	ingestToken  string
 	ingestClient *http.Client
 
-	store Store
+	store          Store
 	strictEnvelope bool
 
 	approvalMu    sync.Mutex
 	actionMu      sync.Mutex
+	standinMu     sync.Mutex
 	handoffNonces *handoffChallenges
 
 	bootNonce     []byte
@@ -220,7 +221,6 @@ func (v *Vault) Frozen() bool {
 	return false
 }
 
-
 // SealKey stores the customer's envelope as-is, keyed by account and service.
 // The envelope is already ciphertext sealed to this vault's public key; only the
 // vault's private half opens it, and the vault decrypts it only on a swap.
@@ -304,7 +304,8 @@ func (v *Vault) SealKeyLocked(accountID, service string, envelope []byte, keyID 
 			return "", "", "", fmt.Errorf("vault: sealed rules: %w", perr)
 		}
 	}
-	if err := v.pinPasskeysFromEnvelope(accountID, payload.Passkeys, payload.RecoveryHash); err != nil {
+	pinEntries, err := v.pinPasskeysFromEnvelope(accountID, payload.Passkeys, payload.RecoveryHash)
+	if err != nil {
 		return "", "", "", err
 	}
 	locked := base64.StdEncoding.EncodeToString(state.Seal(boxKey, plaintext))
@@ -313,22 +314,22 @@ func (v *Vault) SealKeyLocked(accountID, service string, envelope []byte, keyID 
 	if err != nil {
 		return "", "", "", err
 	}
-	if err := v.store.Put(context.Background(), boxStoreKey(accountID, service), raw); err != nil {
+	entries := append(pinEntries,
+		Entry{Key: boxStoreKey(accountID, service), Value: raw},
+		Entry{Key: keyOwnerKey(keyID), Value: []byte(accountID)},
+	)
+	if e, ok, err := v.gatedHostEntry(context.Background(), service); err != nil {
 		return "", "", "", err
-	}
-	if err := v.recordGatedHost(context.Background(), service); err != nil {
-		return "", "", "", err
-	}
-	if err := v.store.Put(context.Background(), keyOwnerKey(keyID), []byte(accountID)); err != nil {
-		return "", "", "", err
+	} else if ok {
+		entries = append(entries, e)
 	}
 	if strings.TrimSpace(payload.Rules) != "" {
-		if err := v.store.Put(context.Background(), rulesStoreKey(keyID), []byte(payload.Rules)); err != nil {
-			return "", "", "", err
-		}
-		if err := v.store.Put(context.Background(), "rulever:"+keyID, mustJSON(ruleVersionRecord{Version: 0, Rule: payload.Rules})); err != nil {
-			return "", "", "", err
-		}
+		entries = append(entries,
+			Entry{Key: rulesStoreKey(keyID), Value: []byte(payload.Rules)},
+			Entry{Key: "rulever:" + keyID, Value: mustJSON(ruleVersionRecord{Version: 0, Rule: payload.Rules})})
+	}
+	if err := v.store.PutBatch(context.Background(), entries); err != nil {
+		return "", "", "", err
 	}
 	return keyID, locked, rec.WrappedSeed, nil
 }
@@ -350,58 +351,84 @@ func (v *Vault) KeyOwner(keyID string) (string, error) {
 }
 
 // ImportLockedBox restores a box the control plane stored (no envelope needed).
-func (v *Vault) ImportLockedBox(accountID, service, keyID, lockedBox, wrappedSeed string) (string, error) {
+// It returns the box key id and the stored wrapped seed record: when this vault
+// already holds the account seed that record is returned as-is and the carried
+// wrapped seed may be stale; a carried seed is only opened and planted when the
+// account has no stored seed yet.
+func (v *Vault) ImportLockedBox(accountID, service, keyID, lockedBox, wrappedSeed string) (string, string, error) {
 	if accountID == "" || service == "" || keyID == "" || lockedBox == "" || wrappedSeed == "" {
-		return "", fmt.Errorf("vault: locked box import needs account, service, key_id, locked_box and wrapped_seed")
+		return "", "", fmt.Errorf("vault: locked box import needs account, service, key_id, locked_box and wrapped_seed")
 	}
 	// The identity inside the encrypted box is the source of truth: never take
 	// the owner or key id from the import request.
-	seedRaw, err := base64.StdEncoding.DecodeString(wrappedSeed)
-	if err != nil {
-		return "", fmt.Errorf("vault: corrupt wrapped seed")
+	var seed []byte
+	var stored string
+	plant := false
+	storedRaw, gerr := v.store.Get(context.Background(), seedStoreKey(accountID))
+	if gerr == nil && len(storedRaw) > 0 {
+		stored = string(storedRaw)
+		dec := storedRaw
+		if b, derr := base64.StdEncoding.DecodeString(stored); derr == nil {
+			dec = b
+		}
+		var err error
+		seed, err = state.Open(v.chipWrapKey, dec)
+		if err != nil {
+			return "", "", fmt.Errorf("vault: stored account seed does not open under this chip")
+		}
+		defer state.Zeroize(seed)
+	} else if gerr != nil && !errors.Is(gerr, ErrNotFound) {
+		return "", "", gerr
 	}
-	seed, err := state.Open(v.chipWrapKey, seedRaw)
-	if err != nil {
-		return "", fmt.Errorf("vault: wrapped seed does not open under this chip")
+	if seed == nil {
+		seedRaw, err := base64.StdEncoding.DecodeString(wrappedSeed)
+		if err != nil {
+			return "", "", fmt.Errorf("vault: corrupt wrapped seed")
+		}
+		seed, err = state.Open(v.chipWrapKey, seedRaw)
+		if err != nil {
+			return "", "", fmt.Errorf("vault: wrapped seed does not open under this chip")
+		}
+		defer state.Zeroize(seed)
+		stored = wrappedSeed
+		plant = true
 	}
-	defer state.Zeroize(seed)
 	lockedRaw, err := base64.StdEncoding.DecodeString(lockedBox)
 	if err != nil {
-		return "", fmt.Errorf("vault: corrupt locked box")
+		return "", "", fmt.Errorf("vault: corrupt locked box")
 	}
 	plain, err := state.Open(deriveBoxKey(seed, accountID, service), lockedRaw)
 	if err != nil {
-		return "", fmt.Errorf("vault: locked box does not open for %s/%s", accountID, service)
+		return "", "", fmt.Errorf("vault: locked box does not open for %s/%s", accountID, service)
 	}
 	var payload SealedKeyPayload
 	if err := json.Unmarshal(plain, &payload); err != nil {
-		return "", fmt.Errorf("vault: locked box payload: %w", err)
+		return "", "", fmt.Errorf("vault: locked box payload: %w", err)
 	}
 	if payload.AccountID != accountID || !strings.EqualFold(payload.Service, service) || payload.KeyID != keyID {
-		return "", fmt.Errorf("vault: locked box identity does not match the import request")
+		return "", "", fmt.Errorf("vault: locked box identity does not match the import request")
 	}
-	rec := boxRecord{KeyID: keyID, Locked: true, LockedBox: lockedBox, WrappedSeed: wrappedSeed}
+	rec := boxRecord{KeyID: keyID, Locked: true, LockedBox: lockedBox, WrappedSeed: stored}
 	raw, err := json.Marshal(rec)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	if err := v.store.Put(context.Background(), boxStoreKey(accountID, service), raw); err != nil {
-		return "", err
+	entries := []Entry{
+		{Key: boxStoreKey(accountID, service), Value: raw},
+		{Key: keyOwnerKey(keyID), Value: []byte(payload.AccountID)},
 	}
-	if err := v.store.Put(context.Background(), keyOwnerKey(keyID), []byte(payload.AccountID)); err != nil {
-		return "", err
+	if plant {
+		entries = append(entries, Entry{Key: seedStoreKey(accountID), Value: []byte(stored)})
 	}
-	// Never overwrite a seed this vault already holds (e.g. after handoff); only
-	// plant the carried wrap when the store has none.
-	if _, err := v.store.Get(context.Background(), seedStoreKey(accountID)); err != nil {
-		if err := v.store.Put(context.Background(), seedStoreKey(accountID), []byte(wrappedSeed)); err != nil {
-			return "", err
-		}
+	if e, ok, err := v.gatedHostEntry(context.Background(), service); err != nil {
+		return "", "", err
+	} else if ok {
+		entries = append(entries, e)
 	}
-	if err := v.recordGatedHost(context.Background(), service); err != nil {
-		return "", err
+	if err := v.store.PutBatch(context.Background(), entries); err != nil {
+		return "", "", err
 	}
-	return keyID, nil
+	return keyID, stored, nil
 }
 
 // GetBox returns the stored box record for an account/service pair.
@@ -616,24 +643,32 @@ func (v *Vault) IsGatedHost(ctx context.Context, host string) bool {
 	return set[host]
 }
 
-func (v *Vault) recordGatedHost(ctx context.Context, host string) error {
+func (v *Vault) gatedHostEntry(ctx context.Context, host string) (Entry, bool, error) {
 	host = strings.ToLower(strings.TrimSpace(host))
 	if host == "" {
-		return nil
+		return Entry{}, false, nil
 	}
 	set := map[string]bool{}
 	if raw, err := v.store.Get(ctx, gatedHostsKey); err == nil {
 		_ = json.Unmarshal(raw, &set)
 	}
 	if set[host] {
-		return nil
+		return Entry{}, false, nil
 	}
 	set[host] = true
 	b, err := json.Marshal(set)
 	if err != nil {
+		return Entry{}, false, err
+	}
+	return Entry{Key: gatedHostsKey, Value: b}, true, nil
+}
+
+func (v *Vault) recordGatedHost(ctx context.Context, host string) error {
+	e, ok, err := v.gatedHostEntry(ctx, host)
+	if err != nil || !ok {
 		return err
 	}
-	return v.store.Put(ctx, gatedHostsKey, b)
+	return v.store.Put(ctx, e.Key, e.Value)
 }
 
 func standinStoreKey(fingerprint string) string {
@@ -671,10 +706,20 @@ func (v *Vault) SetPausedRule(ctx context.Context, ruleID string, rule []byte) e
 	if err != nil || owner == "" {
 		return errors.New("vault: rule id has no sealed key")
 	}
-	if err := v.store.Put(ctx, rulesStoreKey(ruleID), rule); err != nil {
+	if err := v.store.PutRestricting(ctx, []Entry{
+		{Key: rulesStoreKey(ruleID), Value: rule},
+		{Key: pauseMarkerKey(ruleID), Value: []byte("1")},
+	}); err != nil {
 		return err
 	}
-	return v.store.Put(ctx, pauseMarkerKey(ruleID), []byte("1"))
+	return nil
+}
+
+func (v *Vault) DiskUsage() (used, capacity int64, full, failed, ok bool) {
+	if s, isSecure := v.store.(*secureStore); isSecure {
+		return s.diskUsage()
+	}
+	return 0, 0, false, false, false
 }
 
 func pauseMarkerKey(ruleID string) string { return "pausemarker:" + ruleID }
@@ -756,22 +801,18 @@ func (v *Vault) SetSignedRule(ctx context.Context, accountID, ruleID, rule strin
 	if err := v.VerifySignedRule(owner, ruleID, rule, version, assertion); err != nil {
 		return err
 	}
-	if err := v.store.Put(ctx, rulesStoreKey(ruleID), []byte(rule)); err != nil {
-		return err
+	entries := []Entry{
+		{Key: rulesStoreKey(ruleID), Value: []byte(rule)},
 	}
 	b, err := json.Marshal(ruleVersionRecord{Version: version, Rule: rule})
 	if err != nil {
 		return err
 	}
-	if err := v.store.Put(ctx, "rulever:"+ruleID, b); err != nil {
-		return err
-	}
+	entries = append(entries, Entry{Key: "rulever:" + ruleID, Value: b})
 	if v.rulePaused(ruleID) {
-		if err := v.store.Put(ctx, pauseMarkerKey(ruleID), []byte("0")); err != nil {
-			return err
-		}
+		entries = append(entries, Entry{Key: pauseMarkerKey(ruleID), Value: []byte("0")})
 	}
-	return nil
+	return v.store.PutBatch(ctx, entries)
 }
 
 // GetRule loads the account's active rule set.
@@ -788,11 +829,116 @@ type StandinRecord struct {
 	AgentID string `json:"agent_id,omitempty"`
 }
 
+var ErrStandinRetired = errors.New("vault: stand-in key retired")
+
+func forgottenStandinKey(fingerprint string) string { return "forgotten:standin:" + fingerprint }
+
+func (v *Vault) standinRetired(ctx context.Context, fingerprint string) (bool, error) {
+	if _, err := v.store.Get(ctx, forgottenStandinKey(fingerprint)); err == nil {
+		return true, nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return false, err
+	}
+	return false, nil
+}
+
+// StandinKey is one stand-in entry in a replace call.
+type StandinKey struct {
+	Key     string `json:"key"`
+	AgentID string `json:"agent_id,omitempty"`
+}
+
+// ReplaceStandins registers the given stand-ins for a rule id and retires every
+// other stand-in of the same account and rule id, with a tombstone for each
+// removed one, in a single batch.
+func (v *Vault) ReplaceStandins(ctx context.Context, accountID, ruleID string, keys []StandinKey) error {
+	v.standinMu.Lock()
+	defer v.standinMu.Unlock()
+	if accountID == "" {
+		return errors.New("vault: account id is required")
+	}
+	if ruleID == "" {
+		ruleID = accountID
+	}
+	if len(keys) == 0 {
+		return errors.New("vault: at least one stand-in key is required")
+	}
+	if v.HasPasskeys(accountID) {
+		if owner, err := v.KeyOwner(ruleID); err != nil || owner != accountID {
+			return errors.New("vault: stand-in rule id has no sealed key for this account")
+		}
+	}
+	keep := map[string]bool{}
+	var entries []Entry
+	for _, sk := range keys {
+		if sk.Key == "" {
+			return errors.New("vault: stand-in key is required")
+		}
+		fp := standinFingerprint(sk.Key)
+		if keep[fp] {
+			continue
+		}
+		retired, err := v.standinRetired(ctx, fp)
+		if err != nil {
+			return err
+		}
+		if retired {
+			return ErrStandinRetired
+		}
+		raw, err := json.Marshal(StandinRecord{AccountID: accountID, RuleID: ruleID, AgentID: sk.AgentID})
+		if err != nil {
+			return err
+		}
+		entries = append(entries, Entry{Key: standinStoreKey(fp), Value: raw})
+		keep[fp] = true
+	}
+	lister, ok := v.store.(interface{ ListKeys() []string })
+	if !ok {
+		return errors.New("vault: stand-in replace needs the state manifest")
+	}
+	for _, key := range lister.ListKeys() {
+		fp, isStandin := strings.CutPrefix(key, "standin:")
+		if !isStandin || keep[fp] {
+			continue
+		}
+		raw, err := v.store.Get(ctx, key)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			return err
+		}
+		rec := StandinRecord{AccountID: string(raw), RuleID: string(raw)}
+		var parsed StandinRecord
+		if json.Unmarshal(raw, &parsed) == nil && parsed.AccountID != "" {
+			rec = parsed
+			if rec.RuleID == "" {
+				rec.RuleID = rec.AccountID
+			}
+		}
+		if rec.AccountID != accountID || rec.RuleID != ruleID {
+			continue
+		}
+		entries = append(entries,
+			Entry{Key: standinStoreKey(fp), Delete: true},
+			Entry{Key: forgottenStandinKey(fp), Value: []byte("1")})
+	}
+	return v.store.PutBatch(ctx, entries)
+}
+
 // LookupStandin resolves a stand-in (gate) key to its record inside the gate.
 // Only the fingerprint of the key is stored, so the store never holds the key
 // itself. Legacy records store the account id as plain text.
 func (v *Vault) LookupStandin(ctx context.Context, standin string) (StandinRecord, error) {
-	raw, err := v.store.Get(ctx, standinStoreKey(standinFingerprint(standin)))
+	fp := standinFingerprint(standin)
+	retired, rerr := v.standinRetired(ctx, fp)
+	if rerr != nil {
+		return StandinRecord{}, rerr
+	}
+	if retired {
+		return StandinRecord{}, ErrStandinRetired
+	}
+	raw, err := v.store.Get(ctx, standinStoreKey(fp))
 	if err != nil {
 		return StandinRecord{}, err
 	}
@@ -810,8 +956,18 @@ func (v *Vault) LookupStandin(ctx context.Context, standin string) (StandinRecor
 // RegisterStandin records a stand-in key's fingerprint -> (account, rule set, agent).
 // RuleID defaults to the account, which is how pre-secret rule sets were keyed.
 func (v *Vault) RegisterStandin(ctx context.Context, standin, accountID, ruleID string, agentID ...string) error {
+	v.standinMu.Lock()
+	defer v.standinMu.Unlock()
 	if ruleID == "" {
 		ruleID = accountID
+	}
+	fp := standinFingerprint(standin)
+	retired, rerr := v.standinRetired(ctx, fp)
+	if rerr != nil {
+		return rerr
+	}
+	if retired {
+		return ErrStandinRetired
 	}
 	if v.HasPasskeys(accountID) {
 		if owner, err := v.KeyOwner(ruleID); err != nil || owner != accountID {
@@ -826,7 +982,7 @@ func (v *Vault) RegisterStandin(ctx context.Context, standin, accountID, ruleID 
 	if err != nil {
 		return err
 	}
-	return v.store.Put(ctx, standinStoreKey(standinFingerprint(standin)), raw)
+	return v.store.Put(ctx, standinStoreKey(fp), raw)
 }
 
 func blockedKey(accountID, agentID string) string {
@@ -839,7 +995,11 @@ func (v *Vault) SetAgentBlocked(ctx context.Context, accountID, agentID string, 
 	if blocked {
 		val = "1"
 	}
-	return v.store.Put(ctx, blockedKey(accountID, agentID), []byte(val))
+	e := Entry{Key: blockedKey(accountID, agentID), Value: []byte(val)}
+	if blocked {
+		return v.store.PutRestricting(ctx, []Entry{e})
+	}
+	return v.store.PutBatch(ctx, []Entry{e})
 }
 
 // AgentBlocked reports whether the agent is blocked for this account.

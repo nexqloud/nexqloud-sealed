@@ -6,8 +6,8 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -51,13 +51,13 @@ func TestBoxIdentityImportRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ := New()
-	if _, err := b.ImportLockedBox("acct1", "api.stripe.com", "key_github0000000000000000", locked, wrapped); err == nil {
+	if _, _, err := b.ImportLockedBox("acct1", "api.stripe.com", "key_github0000000000000000", locked, wrapped); err == nil {
 		t.Fatal("Stripe box imported under another key id must be refused")
 	}
-	if _, err := b.ImportLockedBox("acct1", "api.github.com", keyID, locked, wrapped); err == nil {
+	if _, _, err := b.ImportLockedBox("acct1", "api.github.com", keyID, locked, wrapped); err == nil {
 		t.Fatal("Stripe box imported under another service must be refused")
 	}
-	if _, err := b.ImportLockedBox("acct1", "api.stripe.com", keyID, locked, wrapped); err != nil {
+	if _, _, err := b.ImportLockedBox("acct1", "api.stripe.com", keyID, locked, wrapped); err != nil {
 		t.Fatalf("valid import: %v", err)
 	}
 	owner, err := b.KeyOwner(keyID)
@@ -281,7 +281,6 @@ func TestBootAnchorRejectsRollbackAndUnreachable(t *testing.T) {
 	}
 }
 
-
 func TestPauseAndResumeWithPasskeys(t *testing.T) {
 	v, p1, _, keyID := setupPasskeyAccount(t)
 	if err := v.SetPausedRule(context.Background(), keyID, []byte("rules:\n  - service: \"*\"\n    decision: deny\n")); err != nil {
@@ -347,9 +346,7 @@ func TestStrictEnvelopeRequiresPasskeyRulesAndApproval(t *testing.T) {
 	}
 }
 
-
 var _ = errors.Is
-
 
 func mockHandoffVerify(t *testing.T) {
 	t.Helper()
@@ -480,7 +477,6 @@ func TestHandoffReleaseComparison(t *testing.T) {
 		t.Fatalf("same release same measurement: %v", err)
 	}
 }
-
 
 func TestOneShotUnblockAndPasskeyAdd(t *testing.T) {
 	v, p1, _, _ := setupPasskeyAccount(t)
