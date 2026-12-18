@@ -201,7 +201,7 @@ func (v *Vault) PrepareHandoff(req HandoffRequest) (HandoffResponse, error) {
 	}
 	if sec, ok := v.store.(*secureStore); ok {
 		for _, key := range sec.ListKeys() {
-			if strings.HasPrefix(key, "seed:") || key == gateSecretCAKey || key == gateSecretTLSKey {
+			if strings.HasPrefix(key, "seed:") || key == gateSecretCAKey || key == gateSecretTLSKey || key == gateSecretPublicKey {
 				continue // re-wrapped separately under the newcomer's chip key
 			}
 			val, gerr := sec.Get(context.Background(), key)

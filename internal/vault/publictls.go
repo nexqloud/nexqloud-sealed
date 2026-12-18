@@ -6,9 +6,11 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 
@@ -25,12 +27,66 @@ func PublicHost() string {
 	return strings.ToLower(strings.TrimSpace(os.Getenv("NEXQLOUD_GATE_PUBLIC_HOST")))
 }
 
+func publicNames(host string) []string {
+	return []string{host, "*." + host}
+}
+
 // EnsurePublicTLSKey creates the public TLS key inside the chip store once.
 func (v *Vault) EnsurePublicTLSKey() error {
 	if _, err := v.publicTLSKey(); err != nil {
 		return err
 	}
 	return nil
+}
+
+// PublicTLSCSR returns a PEM signing request for exactly the public host and
+// its wildcard.
+func (v *Vault) PublicTLSCSR() ([]byte, error) {
+	host := PublicHost()
+	if host == "" {
+		return nil, errors.New("public host is not configured")
+	}
+	key, err := v.publicTLSKey()
+	if err != nil {
+		return nil, err
+	}
+	tmpl := &x509.CertificateRequest{
+		Subject:  pkix.Name{CommonName: host},
+		DNSNames: publicNames(host),
+	}
+	der, err := x509.CreateCertificateRequest(rand.Reader, tmpl, key)
+	if err != nil {
+		return nil, err
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der}), nil
+}
+
+// SetPublicTLSCert installs a signed chain for the public names after checking
+// that its leaf belongs to the chip key and covers both names.
+func (v *Vault) SetPublicTLSCert(chainPEM string) error {
+	host := PublicHost()
+	if host == "" {
+		return errors.New("public host is not configured")
+	}
+	leaf, err := leafCertificate([]byte(chainPEM))
+	if err != nil {
+		return err
+	}
+	key, err := v.publicTLSKey()
+	if err != nil {
+		return err
+	}
+	pub, ok := leaf.PublicKey.(*ecdsa.PublicKey)
+	if !ok || !pub.Equal(&key.PublicKey) {
+		return errors.New("certificate public key is not the chip key")
+	}
+	if err := leaf.VerifyHostname(host); err != nil {
+		return fmt.Errorf("certificate does not cover %s", host)
+	}
+	if err := leaf.VerifyHostname("wildcard." + host); err != nil {
+		return fmt.Errorf("certificate does not cover *.%s", host)
+	}
+	return v.store.Put(contextBg(), gateSecretPublicCert, []byte(chainPEM))
 }
 
 // PublicTLSCertKeyPair returns the installed public chain and chip key. An
@@ -121,4 +177,23 @@ func (v *Vault) publicTLSKey() (*ecdsa.PrivateKey, error) {
 		return nil, err
 	}
 	return key, nil
+}
+
+func leafCertificate(chainPEM []byte) (*x509.Certificate, error) {
+	rest := chainPEM
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			return nil, errors.New("no certificate in chain")
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse certificate: %w", err)
+		}
+		return cert, nil
+	}
 }

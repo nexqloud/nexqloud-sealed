@@ -2,13 +2,21 @@ package vault
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type publicUpstream struct {
@@ -212,4 +220,75 @@ func TestPublicListenerHostFormAndRouting(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("/health status = %d", rec.Code)
 	}
+}
+
+func TestPublicCertRejectsForeignKey(t *testing.T) {
+	t.Setenv("NEXQLOUD_DEV", "1")
+	t.Setenv("NEXQLOUD_GATE_PUBLIC_HOST", "gate.test.example")
+	v, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	csrPEM, err := v.PublicTLSCSR()
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, _ := pem.Decode(csrPEM)
+	if block == nil || block.Type != "CERTIFICATE REQUEST" {
+		t.Fatal("CSR is not a PEM certificate request")
+	}
+	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(csr.DNSNames) != 2 || csr.DNSNames[0] != "gate.test.example" || csr.DNSNames[1] != "*.gate.test.example" {
+		t.Fatalf("CSR names = %v", csr.DNSNames)
+	}
+
+	cfg := v.PublicListenerTLSConfig()
+	if cert, err := cfg.GetCertificate(nil); err != nil || cert != nil {
+		t.Fatalf("before install: cert = %v, err = %v", cert, err)
+	}
+
+	foreign, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.SetPublicTLSCert(selfSignedChain(t, foreign)); err == nil {
+		t.Fatal("a chain for another key must be refused")
+	}
+	if cert, err := cfg.GetCertificate(nil); err != nil || cert != nil {
+		t.Fatalf("after refused install: cert = %v, err = %v", cert, err)
+	}
+
+	own, err := v.publicTLSKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.SetPublicTLSCert(selfSignedChain(t, own)); err != nil {
+		t.Fatalf("chip key chain refused: %v", err)
+	}
+	if cert, err := cfg.GetCertificate(nil); err != nil || cert == nil {
+		t.Fatalf("after install: cert = %v, err = %v", cert, err)
+	}
+}
+
+func selfSignedChain(t *testing.T, key *ecdsa.PrivateKey) string {
+	t.Helper()
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "gate.test.example"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              []string{"gate.test.example", "*.gate.test.example"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 }

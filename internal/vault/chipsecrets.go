@@ -294,6 +294,11 @@ func (v *Vault) rawGateSecrets() (map[string][]byte, ChipSecrets, error) {
 	} else if len(tlsKey) > 0 {
 		out["tls"] = tlsKey
 	}
+	if publicKey, err := open(gateSecretPublicKey); err != nil {
+		return nil, ChipSecrets{}, err
+	} else if len(publicKey) > 0 {
+		out["publictls"] = publicKey
+	}
 	return out, v.ChipSecrets(), nil
 }
 
@@ -312,6 +317,7 @@ func (v *Vault) importRawGateSecrets(keys map[string][]byte, certs ChipSecrets) 
 	}
 	add(gateSecretCAKey, keys["gateca"])
 	add(gateSecretTLSKey, keys["tls"])
+	add(gateSecretPublicKey, keys["publictls"])
 	addPEM := func(storeKey, pemStr string) {
 		if strings.TrimSpace(pemStr) != "" {
 			entries = append(entries, Entry{Key: storeKey, Value: []byte(pemStr)})
