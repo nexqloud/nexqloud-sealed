@@ -333,7 +333,7 @@ func TestStrictEnvelopeRequiresPasskeyRulesAndApproval(t *testing.T) {
 	// With a passkey approval covering key id, hosts and first rules it succeeds.
 	newID := "key_0123456789abcdef01234567"
 	rules := "rules:\n  - service: \"*\"\n    decision: allow\n"
-	ch, _ := newKeyChallenge("acct1", newID, "api.github.com", []string{"api.github.com"}, rules)
+	ch, _ := newKeyChallenge("acct1", newID, "api.github.com", "", []string{"api.github.com"}, rules)
 	approval := pk1.assert(t, ch)
 	env3 := testEnvelope(t, v2, "acct1", "api.github.com", "gh", func(p *SealedKeyPayload) {
 		p.KeyID = newID

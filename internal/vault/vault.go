@@ -74,6 +74,7 @@ type Vault struct {
 	approvalMu    sync.Mutex
 	actionMu      sync.Mutex
 	standinMu     sync.Mutex
+	gateKeyMu     sync.Mutex
 	handoffNonces *handoffChallenges
 
 	bootNonce     []byte
@@ -269,15 +270,36 @@ func (v *Vault) SealKeyLocked(accountID, service string, envelope []byte, keyID 
 	}
 	payload.KeyID = keyID
 	payload.Service = service
+	serviceName, err := normalizeServiceName(payload.ServiceName)
+	if err != nil {
+		return "", "", "", err
+	}
+	payload.ServiceName = serviceName
 	if existing, err := v.GetBox(accountID, service); err == nil && existing.KeyID == keyID && existing.Locked {
-		if _, _, ierr := v.GetBoxByKeyID(accountID, keyID); errors.Is(ierr, ErrNotFound) {
-			e, eerr := boxIDEntry(accountID, service, existing)
-			if eerr != nil {
-				return "", "", "", eerr
+		if existing.ServiceName != "" && existing.ServiceName != serviceName {
+			return "", "", "", fmt.Errorf("vault: sealed key already has service name %q", existing.ServiceName)
+		}
+		nameEntries, nerr := v.serviceNameEntries(context.Background(), accountID, keyID, serviceName)
+		if nerr != nil {
+			return "", "", "", nerr
+		}
+		var entries []Entry
+		if existing.ServiceName != serviceName {
+			existing.ServiceName = serviceName
+			b, merr := json.Marshal(existing)
+			if merr != nil {
+				return "", "", "", merr
 			}
-			if perr := v.store.Put(context.Background(), e.Key, e.Value); perr != nil {
-				return "", "", "", perr
-			}
+			entries = append(entries, Entry{Key: boxStoreKey(accountID, service), Value: b})
+		}
+		e, eerr := boxIDEntry(accountID, service, existing)
+		if eerr != nil {
+			return "", "", "", eerr
+		}
+		entries = append(entries, e)
+		entries = append(entries, nameEntries...)
+		if perr := v.store.PutBatch(context.Background(), entries); perr != nil {
+			return "", "", "", perr
 		}
 		return keyID, existing.LockedBox, existing.WrappedSeed, nil
 	}
@@ -296,7 +318,7 @@ func (v *Vault) SealKeyLocked(accountID, service string, envelope []byte, keyID 
 			if payload.KeyApproval == nil || payload.KeyID == "" {
 				return "", "", "", errors.New("vault: a new key on an account with passkeys needs a passkey approval")
 			}
-			ch, cerr := newKeyChallenge(accountID, payload.KeyID, service, payload.Hosts, payload.Rules)
+			ch, cerr := newKeyChallenge(accountID, payload.KeyID, service, serviceName, payload.Hosts, payload.Rules)
 			if cerr != nil {
 				return "", "", "", cerr
 			}
@@ -318,7 +340,7 @@ func (v *Vault) SealKeyLocked(accountID, service string, envelope []byte, keyID 
 		return "", "", "", err
 	}
 	locked := base64.StdEncoding.EncodeToString(state.Seal(boxKey, plaintext))
-	rec := boxRecord{KeyID: keyID, Locked: true, LockedBox: locked, WrappedSeed: base64.StdEncoding.EncodeToString(wrappedSeed)}
+	rec := boxRecord{KeyID: keyID, ServiceName: serviceName, Locked: true, LockedBox: locked, WrappedSeed: base64.StdEncoding.EncodeToString(wrappedSeed)}
 	raw, err := json.Marshal(rec)
 	if err != nil {
 		return "", "", "", err
@@ -327,11 +349,16 @@ func (v *Vault) SealKeyLocked(accountID, service string, envelope []byte, keyID 
 	if err != nil {
 		return "", "", "", err
 	}
+	nameEntries, err := v.serviceNameEntries(context.Background(), accountID, keyID, serviceName)
+	if err != nil {
+		return "", "", "", err
+	}
 	entries := append(pinEntries,
 		Entry{Key: boxStoreKey(accountID, service), Value: raw},
 		idEntry,
 		Entry{Key: keyOwnerKey(keyID), Value: []byte(accountID)},
 	)
+	entries = append(entries, nameEntries...)
 	if e, ok, err := v.gatedHostEntry(context.Background(), service); err != nil {
 		return "", "", "", err
 	} else if ok {
@@ -422,7 +449,15 @@ func (v *Vault) ImportLockedBox(accountID, service, keyID, lockedBox, wrappedSee
 	if payload.AccountID != accountID || !strings.EqualFold(payload.Service, service) || payload.KeyID != keyID {
 		return "", "", fmt.Errorf("vault: locked box identity does not match the import request")
 	}
-	rec := boxRecord{KeyID: keyID, Locked: true, LockedBox: lockedBox, WrappedSeed: stored}
+	serviceName, err := normalizeServiceName(payload.ServiceName)
+	if err != nil {
+		return "", "", err
+	}
+	nameEntries, err := v.serviceNameEntries(context.Background(), accountID, keyID, serviceName)
+	if err != nil {
+		return "", "", err
+	}
+	rec := boxRecord{KeyID: keyID, ServiceName: serviceName, Locked: true, LockedBox: lockedBox, WrappedSeed: stored}
 	raw, err := json.Marshal(rec)
 	if err != nil {
 		return "", "", err
@@ -436,6 +471,7 @@ func (v *Vault) ImportLockedBox(accountID, service, keyID, lockedBox, wrappedSee
 		idEntry,
 		{Key: keyOwnerKey(keyID), Value: []byte(payload.AccountID)},
 	}
+	entries = append(entries, nameEntries...)
 	if plant {
 		entries = append(entries, Entry{Key: seedStoreKey(accountID), Value: []byte(stored)})
 	}
@@ -488,10 +524,6 @@ func (v *Vault) GetBoxByKeyID(accountID, keyID string) (boxRecord, string, error
 // (what the gate's door knows), not by the key id. The box is fetched from the
 // outside store on every call, so the vault holds no key material between calls.
 func (v *Vault) Swap(ctx context.Context, accountID, service, method, targetHost, path string, headers map[string]string, body []byte, ruleSetHash string, agentID ...string) (SwapResult, error) {
-	agent := ""
-	if len(agentID) > 0 {
-		agent = agentID[0]
-	}
 	raw, err := v.store.Get(ctx, boxStoreKey(accountID, service))
 	if err != nil {
 		return SwapResult{}, fmt.Errorf("vault: no sealed key for service %q", service)
@@ -500,6 +532,31 @@ func (v *Vault) Swap(ctx context.Context, accountID, service, method, targetHost
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		return SwapResult{}, fmt.Errorf("vault: corrupt key box: %w", err)
 	}
+	return v.swapBox(ctx, accountID, service, rec, method, targetHost, path, headers, body, ruleSetHash, firstAgent(agentID))
+}
+
+// SwapByKeyID swaps for one sealed key addressed by its key id, so two secrets
+// for the same host each use their own key. The host comes from the vault's own
+// key-id record, never from the caller.
+func (v *Vault) SwapByKeyID(ctx context.Context, accountID, keyID, method, targetHost, path string, headers map[string]string, body []byte, ruleSetHash string, agentID ...string) (SwapResult, error) {
+	rec, host, err := v.GetBoxByKeyID(accountID, keyID)
+	if err != nil {
+		return SwapResult{}, fmt.Errorf("vault: no sealed key for key id %q", keyID)
+	}
+	if !strings.EqualFold(host, targetHost) {
+		return SwapResult{}, fmt.Errorf("vault: key id %q is sealed for another host", keyID)
+	}
+	return v.swapBox(ctx, accountID, host, rec, method, targetHost, path, headers, body, ruleSetHash, firstAgent(agentID))
+}
+
+func firstAgent(agentID []string) string {
+	if len(agentID) > 0 {
+		return agentID[0]
+	}
+	return ""
+}
+
+func (v *Vault) swapBox(ctx context.Context, accountID, service string, rec boxRecord, method, targetHost, path string, headers map[string]string, body []byte, ruleSetHash, agent string) (SwapResult, error) {
 	box := Box{KeyID: rec.KeyID, AccountID: accountID, Service: service}
 
 	var payload SealedKeyPayload
@@ -646,6 +703,7 @@ func (v *Vault) Attestation(nonce []byte) (map[string]any, error) {
 // sealed blob, never the plaintext key.
 type boxRecord struct {
 	KeyID       string `json:"key_id"`
+	ServiceName string `json:"service_name,omitempty"`
 	Ciphertext  string `json:"ciphertext,omitempty"` // legacy v2 envelope at rest
 	Locked      bool   `json:"locked,omitempty"`
 	LockedBox   string `json:"locked_box,omitempty"`

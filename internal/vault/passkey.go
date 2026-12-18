@@ -556,15 +556,16 @@ func (v *Vault) AddPasskeyOneShot(ctx context.Context, accountID string, newPass
 	return v.savePasskeys(accountID, list)
 }
 
-func newKeyChallenge(accountID, keyID, service string, hosts []string, rules string) ([]byte, error) {
+func newKeyChallenge(accountID, keyID, service, serviceName string, hosts []string, rules string) ([]byte, error) {
 	return canonicalChallenge(struct {
-		Action    string   `json:"action"`
-		AccountID string   `json:"account_id"`
-		KeyID     string   `json:"key_id"`
-		Service   string   `json:"service"`
-		Hosts     []string `json:"hosts"`
-		Rules     string   `json:"rules"`
-	}{"new_key", accountID, keyID, service, hosts, rules})
+		Action      string   `json:"action"`
+		AccountID   string   `json:"account_id"`
+		KeyID       string   `json:"key_id"`
+		Service     string   `json:"service"`
+		ServiceName string   `json:"service_name"`
+		Hosts       []string `json:"hosts"`
+		Rules       string   `json:"rules"`
+	}{"new_key", accountID, keyID, service, serviceName, hosts, rules})
 }
 
 func agentBlockedChallenge(accountID, agentID string, blocked bool) ([]byte, error) {
