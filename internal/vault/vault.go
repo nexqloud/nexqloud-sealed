@@ -75,6 +75,7 @@ type Vault struct {
 	actionMu      sync.Mutex
 	standinMu     sync.Mutex
 	gateKeyMu     sync.Mutex
+	publicTLSMu   sync.Mutex
 	handoffNonces *handoffChallenges
 
 	bootNonce     []byte

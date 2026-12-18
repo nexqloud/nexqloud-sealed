@@ -24,6 +24,8 @@ var allowedHostSettings = map[string]bool{
 	"NEXQLOUD_SOCKS_USER":          true,
 	"NEXQLOUD_SOCKS_PASS":          true,
 	"NEXQLOUD_CONTROL_TOKEN":       true,
+	"NEXQLOUD_GATE_PUBLIC_HOST":    true,
+	"NEXQLOUD_GATE_PUBLIC_ADDR":    true,
 	"NEXQLOUD_CP_INGEST_URL":       true,
 	"NEXQLOUD_CP_INGEST_TOKEN":     true,
 	"NEXQLOUD_NET_IP":              true,

@@ -88,6 +88,7 @@ func main() {
 		log.Fatalf("init vault: %v", err)
 	}
 	srv.vault = v
+	srv.door = vault.NewDoor(v)
 	if ingestURL := strings.TrimSpace(os.Getenv("NEXQLOUD_CP_INGEST_URL")); ingestURL != "" {
 		v.SetIngest(ingestURL, strings.TrimSpace(os.Getenv("NEXQLOUD_CP_INGEST_TOKEN")))
 		log.Printf("gate receipts pushed to %s", ingestURL)
@@ -98,6 +99,13 @@ func main() {
 		log.Fatalf("chip secrets: %v", err)
 	}
 	log.Printf("chip secrets ready: gate_ca=%v tls_cert=%v", chipSecrets.GateCACertPEM != "", chipSecrets.TLSCertPEM != "")
+
+	publicHost := vault.PublicHost()
+	if publicHost != "" {
+		if err := v.EnsurePublicTLSKey(); err != nil {
+			log.Fatalf("public tls key: %v", err)
+		}
+	}
 
 	tlsConfig, _, err := loadTLSConfig(v)
 	if err != nil {
@@ -113,7 +121,21 @@ func main() {
 		log.Fatal(s.ListenAndServe())
 	}()
 
-	srv.door = vault.NewDoor(v)
+	publicAddr := strings.TrimSpace(os.Getenv("NEXQLOUD_GATE_PUBLIC_ADDR"))
+	if publicAddr != "" {
+		if publicHost == "" {
+			log.Fatal("NEXQLOUD_GATE_PUBLIC_HOST is required with NEXQLOUD_GATE_PUBLIC_ADDR")
+		}
+		publicSrv := &http.Server{
+			Addr:      publicAddr,
+			Handler:   vault.NewPublicListener(srv.door, publicHost, http.HandlerFunc(srv.handleHealth), http.HandlerFunc(srv.handleAttest)),
+			TLSConfig: v.PublicListenerTLSConfig(),
+		}
+		go func() {
+			log.Printf("sealed-vault public listening on %s", publicAddr)
+			log.Fatal(publicSrv.ListenAndServeTLS("", ""))
+		}()
+	}
 	if err := startSOCKS(srv.door, v); err != nil {
 		log.Fatalf("socks5: %v", err)
 	}
