@@ -54,13 +54,21 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	accountID := rec.AccountID
 
 	service := r.Header.Get("X-Gate-Host")
-	if service == "" {
-		http.Error(w, `{"error":"X-Gate-Host header required"}`, http.StatusBadRequest)
-		return
-	}
 	rawPath := r.Header.Get("X-Gate-Path")
 	if rawPath == "" {
 		rawPath = "/"
+	}
+	if service == "" {
+		// An outside call names only its stand-in: the host is the one the
+		// vault sealed into the key the stand-in points at.
+		box, host, berr := d.vault.GetBoxByKeyID(accountID, rec.RuleID)
+		if berr != nil || box.KeyID != rec.RuleID {
+			raw := d.decisionReceipt(w, rec, "", r.Method, rawPath, http.StatusForbidden, DecisionDeny, "", "")
+			writeDecision(w, http.StatusForbidden, DecisionDeny)
+			d.vault.PushReceipt(r.Context(), ReceiptPing{AccountID: accountID, AgentID: rec.AgentID, Service: "", Method: r.Method, Path: rawPath, Decision: string(DecisionDeny), Status: http.StatusForbidden, Receipt: raw})
+			return
+		}
+		service = host
 	}
 	path, err := CanonicalPath(rawPath)
 	if err != nil {
