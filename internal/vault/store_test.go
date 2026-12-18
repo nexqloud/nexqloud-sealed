@@ -48,9 +48,9 @@ func TestStorePersistsCiphertextOutside(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A locked key box, the wrapped seed, the seed index, the key-owner index,
-	// a rule set and the gated-host index: six blobs on disk.
-	if len(files) != 7 {
-		t.Fatalf("expected 7 store files, found %d", len(files))
+	// The locked key box and its key-id index, the wrapped seed and its indexes,
+	// the key-owner index, a rule set and the gated-host index: eight blobs.
+	if len(files) != 8 {
+		t.Fatalf("expected 8 store files, found %d", len(files))
 	}
 }
