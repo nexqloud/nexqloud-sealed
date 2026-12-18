@@ -54,6 +54,7 @@ func main() {
 	controlMux.HandleFunc("/v1/rules", srv.requireReady(requireControlToken(srv.handleRules)))
 	controlMux.HandleFunc("/v1/standins", srv.requireReady(requireControlToken(srv.handleStandins)))
 	controlMux.HandleFunc("/v1/standins/replace", srv.requireReady(requireControlToken(srv.handleStandinsReplace)))
+	controlMux.HandleFunc("/v1/gate-keys", srv.requireReady(requireControlToken(srv.handleGateKeys)))
 	controlMux.HandleFunc("/v1/agents/blocked", srv.requireReady(requireControlToken(srv.handleAgentBlocked)))
 	controlMux.HandleFunc("/v1/action-challenge", srv.requireReady(requireControlToken(srv.handleActionChallenge)))
 	controlMux.HandleFunc("/v1/approvals", srv.requireReady(requireControlToken(srv.handleApprovals)))
@@ -181,7 +182,7 @@ func requireControlToken(next http.HandlerFunc) http.HandlerFunc {
 func mergeMux(public, control *http.ServeMux) *http.ServeMux {
 	out := http.NewServeMux()
 	out.Handle("/", public)
-	for _, path := range []string{"/v1/keys", "/v1/rules", "/v1/standins", "/v1/standins/replace", "/v1/agents/blocked", "/v1/action-challenge", "/v1/approvals", "/v1/approvals/decide", "/v1/chipsecrets", "/v1/tls/cert", "/v1/passkeys", "/v1/passkeys/reset", "/v1/handoff/challenge", "/v1/handoff/claim", "/v1/handoff/pull", "/v1/handoff/unfreeze", "/gate"} {
+	for _, path := range []string{"/v1/keys", "/v1/rules", "/v1/standins", "/v1/standins/replace", "/v1/gate-keys", "/v1/agents/blocked", "/v1/action-challenge", "/v1/approvals", "/v1/approvals/decide", "/v1/chipsecrets", "/v1/tls/cert", "/v1/passkeys", "/v1/passkeys/reset", "/v1/handoff/challenge", "/v1/handoff/claim", "/v1/handoff/pull", "/v1/handoff/unfreeze", "/gate"} {
 		p := path
 		out.HandleFunc(p, func(w http.ResponseWriter, r *http.Request) {
 			control.ServeHTTP(w, r)
@@ -526,6 +527,27 @@ func (s *server) handleAttest(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleKeys(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodDelete {
+		var req struct {
+			AccountID string `json:"account_id"`
+			KeyID     string `json:"key_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		if req.AccountID == "" || req.KeyID == "" {
+			http.Error(w, "account_id and key_id are required", http.StatusBadRequest)
+			return
+		}
+		if err := s.vault.DeleteKey(r.Context(), req.AccountID, req.KeyID); err != nil {
+			log.Printf("delete key: %v", err)
+			http.Error(w, "could not delete key", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -740,6 +762,59 @@ func (s *server) handleStandinsReplace(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		http.Error(w, "could not replace stand-ins", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleGateKeys replaces an agent's complete set of gate keys. Hashes left
+// out are revoked and tombstoned. PUT /v1/gate-keys
+// {account, agent, keys: [{hash, valid_until, allowed_networks}]}
+func (s *server) handleGateKeys(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPut {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Account   string               `json:"account"`
+		AccountID string               `json:"account_id"`
+		Agent     string               `json:"agent"`
+		AgentID   string               `json:"agent_id"`
+		Keys      []vault.GateKeyInput `json:"keys"`
+		GateKeys  []vault.GateKeyInput `json:"gate_keys"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	accountID := req.Account
+	if accountID == "" {
+		accountID = req.AccountID
+	}
+	agentID := req.Agent
+	if agentID == "" {
+		agentID = req.AgentID
+	}
+	if accountID == "" || agentID == "" {
+		http.Error(w, "account and agent are required", http.StatusBadRequest)
+		return
+	}
+	keys := req.Keys
+	if keys == nil {
+		keys = req.GateKeys
+	}
+	if err := s.vault.ReplaceGateKeys(r.Context(), accountID, agentID, keys); err != nil {
+		log.Printf("replace gate keys: %v", err)
+		switch {
+		case errors.Is(err, vault.ErrGateKeyRetired):
+			http.Error(w, "gate key retired", http.StatusConflict)
+		case strings.HasPrefix(err.Error(), "vault: gate key hash"), strings.HasPrefix(err.Error(), "vault: duplicate"), strings.HasPrefix(err.Error(), "vault: invalid"), strings.HasPrefix(err.Error(), "vault: account"):
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		case strings.HasPrefix(err.Error(), "vault: gate key expiry"), strings.HasPrefix(err.Error(), "vault: gate key hash belongs"):
+			http.Error(w, err.Error(), http.StatusConflict)
+		default:
+			http.Error(w, "could not replace gate keys", http.StatusInternalServerError)
+		}
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

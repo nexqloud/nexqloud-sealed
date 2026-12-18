@@ -8,12 +8,13 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 )
 
 // decisionReceipt signs a no-key decision receipt, sets it on the response, and
 // returns the raw JSON for the receipt ping.
-func (d *Door) decisionReceipt(w http.ResponseWriter, rec StandinRecord, service, method, path string, status int, decision Decision, ruleSetHash, approvalID string) json.RawMessage {
-	rcpt, err := d.vault.signDecisionReceipt(rec.AccountID, rec.RuleID, service, method, service, path, status, decision, ruleSetHash, rec.AgentID, approvalID)
+func (d *Door) decisionReceipt(w http.ResponseWriter, accountID, keyID, agentID, service, method, path string, status int, decision Decision, ruleSetHash, approvalID string) json.RawMessage {
+	rcpt, err := d.vault.signDecisionReceipt(accountID, keyID, service, method, service, path, status, decision, ruleSetHash, agentID, approvalID)
 	if err != nil {
 		slog.Error("gate: sign decision receipt failed", "error", err)
 		return nil
@@ -28,9 +29,9 @@ func (d *Door) decisionReceipt(w http.ResponseWriter, rec StandinRecord, service
 
 const maxGateBodyBytes = 2 << 20
 
-// Door is the gate's entry point: it resolves the stand-in key to an account,
-// loads and decrypts the account's rule set, evaluates the call, and on allow
-// swaps in-process and forwards. It runs entirely inside the TEE.
+// Door handles gated calls: it resolves the presented key to an account and
+// agent, loads and decrypts the secret's rule set, evaluates the call, and on
+// allow swaps in-process and forwards. It runs entirely inside the TEE.
 type Door struct {
 	vault *Vault
 }
@@ -39,43 +40,97 @@ func NewDoor(v *Vault) *Door {
 	return &Door{vault: v}
 }
 
+type caller struct {
+	accountID string
+	agentID   string
+	keyID     string
+	gateKey   bool
+	networks  []string
+}
+
 // ServeHTTP handles one gated call. Every HTTP method is forwarded verbatim;
-// the stand-in key travels in X-API-Key, the target host/path in X-Gate-Host
-// and X-Gate-Path.
+// the key travels in X-API-Key, the service name in X-Gate-Service (or the
+// legacy host in X-Gate-Host), and the path in X-Gate-Path.
 func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if d.vault.Frozen() {
 		http.Error(w, `{"error":"gate is handing over"}`, http.StatusServiceUnavailable)
 		return
 	}
-	rec, ok := d.resolveAccount(w, r)
+	c, ok := d.resolveCaller(w, r)
 	if !ok {
 		return
 	}
-	accountID := rec.AccountID
-
-	service := r.Header.Get("X-Gate-Host")
+	accountID := c.accountID
+	name := strings.TrimSpace(r.Header.Get("X-Gate-Service"))
+	hostHeader := r.Header.Get("X-Gate-Host")
 	rawPath := r.Header.Get("X-Gate-Path")
 	if rawPath == "" {
 		rawPath = "/"
 	}
-	if service == "" {
-		// An outside call names only its stand-in: the host is the one the
-		// vault sealed into the key the stand-in points at.
-		box, host, berr := d.vault.GetBoxByKeyID(accountID, rec.RuleID)
-		if berr != nil || box.KeyID != rec.RuleID {
-			raw := d.decisionReceipt(w, rec, "", r.Method, rawPath, http.StatusForbidden, DecisionDeny, "", "")
-			writeDecision(w, http.StatusForbidden, DecisionDeny)
-			d.vault.PushReceipt(r.Context(), ReceiptPing{AccountID: accountID, AgentID: rec.AgentID, Service: "", Method: r.Method, Path: rawPath, Decision: string(DecisionDeny), Status: http.StatusForbidden, Receipt: raw})
-			return
-		}
-		service = host
+	label := name
+	if label == "" {
+		label = hostHeader
 	}
+	deny := func(service string, path string, status int, ruleSetHash, approvalID string) {
+		raw := d.decisionReceipt(w, c.accountID, c.keyID, c.agentID, service, r.Method, path, status, DecisionDeny, ruleSetHash, approvalID)
+		writeDecision(w, status, DecisionDeny)
+		d.vault.PushReceipt(r.Context(), ReceiptPing{
+			AccountID: accountID,
+			AgentID:   c.agentID,
+			Service:   service,
+			Method:    r.Method,
+			Path:      path,
+			Decision:  string(DecisionDeny),
+			Status:    status,
+			Receipt:   raw,
+		})
+	}
+
 	path, err := CanonicalPath(rawPath)
 	if err != nil {
-		d.decisionReceipt(w, rec, service, r.Method, rawPath, http.StatusBadRequest, DecisionDeny, "", "")
-		writeDecision(w, http.StatusBadRequest, DecisionDeny)
+		deny(label, rawPath, http.StatusBadRequest, "", "")
 		return
 	}
+
+	if c.agentID != "" && d.vault.AgentBlocked(r.Context(), accountID, c.agentID) {
+		deny(label, path, http.StatusForbidden, "", "")
+		return
+	}
+
+	if c.gateKey {
+		if !callerAllowed(c.networks, r.RemoteAddr) {
+			deny(name, path, http.StatusForbidden, "", "")
+			return
+		}
+		if name == "" {
+			deny("", path, http.StatusForbidden, "", "")
+			return
+		}
+		keyID, err := d.vault.ServiceKeyID(r.Context(), accountID, name)
+		if err != nil {
+			deny(name, path, http.StatusForbidden, "", "")
+			return
+		}
+		c.keyID = keyID
+	}
+
+	box, host, found := d.resolveBox(accountID, c.keyID, hostHeader)
+	if !found {
+		deny(label, path, http.StatusForbidden, "", "")
+		return
+	}
+	if c.gateKey {
+		if box.ServiceName == "" || !strings.EqualFold(box.ServiceName, name) {
+			deny(name, path, http.StatusForbidden, "", "")
+			return
+		}
+	} else if name != "" {
+		if box.ServiceName == "" || !strings.EqualFold(box.ServiceName, name) {
+			deny(name, path, http.StatusForbidden, "", "")
+			return
+		}
+	}
+	service := host
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxGateBodyBytes+1))
 	if err != nil {
@@ -87,44 +142,15 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if rec.AgentID != "" && d.vault.AgentBlocked(r.Context(), accountID, rec.AgentID) {
-		raw := d.decisionReceipt(w, rec, service, r.Method, path, http.StatusForbidden, DecisionDeny, "", "")
-		writeDecision(w, http.StatusForbidden, DecisionDeny)
-		d.vault.PushReceipt(r.Context(), ReceiptPing{
-			AccountID: accountID,
-			AgentID:   rec.AgentID,
-			Service:   service,
-			Method:    r.Method,
-			Path:      path,
-			Decision:  string(DecisionDeny),
-			Status:    http.StatusForbidden,
-			Receipt:   raw,
-		})
-		return
-	}
-
-	// The rules the stand-in points at must belong to the sealed key for this
-	// service: a stand-in for one secret can never drive another secret's box.
-	if box, berr := d.vault.GetBox(accountID, service); berr != nil || box.KeyID != rec.RuleID {
-		raw := d.decisionReceipt(w, rec, service, r.Method, path, http.StatusForbidden, DecisionDeny, "", "")
-		writeDecision(w, http.StatusForbidden, DecisionDeny)
-		d.vault.PushReceipt(r.Context(), ReceiptPing{AccountID: accountID, AgentID: rec.AgentID, Service: service, Method: r.Method, Path: path, Decision: string(DecisionDeny), Status: http.StatusForbidden, Receipt: raw})
-		return
-	}
-	ruleYAML, err := d.vault.GetRule(r.Context(), rec.RuleID)
+	ruleYAML, err := d.vault.GetRule(r.Context(), c.keyID)
 	if err != nil {
-		// No (or unopenable) rule set: fail closed, with a signed receipt.
-		raw := d.decisionReceipt(w, rec, service, r.Method, path, http.StatusForbidden, DecisionDeny, "", "")
-		writeDecision(w, http.StatusForbidden, DecisionDeny)
-		d.vault.PushReceipt(r.Context(), ReceiptPing{AccountID: accountID, AgentID: rec.AgentID, Service: service, Method: r.Method, Path: path, Decision: string(DecisionDeny), Status: http.StatusForbidden, Receipt: raw})
+		deny(service, path, http.StatusForbidden, "", "")
 		return
 	}
 	ruleSet, err := ParseRules(ruleYAML)
 	if err != nil {
 		slog.Error("gate rule parse error", "error", err)
-		raw := d.decisionReceipt(w, rec, service, r.Method, path, http.StatusForbidden, DecisionDeny, hashBytes(ruleYAML), "")
-		writeDecision(w, http.StatusForbidden, DecisionDeny)
-		d.vault.PushReceipt(r.Context(), ReceiptPing{AccountID: accountID, AgentID: rec.AgentID, Service: service, Method: r.Method, Path: path, Decision: string(DecisionDeny), RuleSetHash: hashBytes(ruleYAML), Status: http.StatusForbidden, Receipt: raw})
+		deny(service, path, http.StatusForbidden, hashBytes(ruleYAML), "")
 		return
 	}
 	ruleSetHash := hashBytes(ruleYAML)
@@ -141,7 +167,7 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	decision := ruleSet.Evaluate(call)
 	var approvalID string
 	if decision == DecisionHold {
-		outcome, ap, err := d.vault.ResolveHold(r.Context(), accountID, rec.RuleID, service, call.Method, path, body, rec.AgentID)
+		outcome, ap, err := d.vault.ResolveHold(r.Context(), accountID, c.keyID, service, call.Method, path, body, c.agentID)
 		if err != nil {
 			slog.Error("gate approval hold failed", "error", err)
 			http.Error(w, `{"error":"gate approval failed"}`, http.StatusBadGateway)
@@ -150,7 +176,6 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		approvalID = ap.ID
 		switch outcome {
 		case ApprovalApproved:
-			// A person approved this exact request: it proceeds as allow, once.
 			decision = DecisionAllow
 		case "denied":
 			decision = DecisionDeny
@@ -161,7 +186,7 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var rawReceipt json.RawMessage
 	switch decision {
 	case DecisionAllow:
-		result, err := d.vault.Swap(r.Context(), accountID, service, call.Method, service, path, firstHeaders(call.Headers), body, ruleSetHash, rec.AgentID)
+		result, err := d.vault.SwapByKeyID(r.Context(), accountID, c.keyID, call.Method, service, path, firstHeaders(call.Headers), body, ruleSetHash, c.agentID)
 		if err != nil {
 			slog.Error("gate swap failed", "error", err)
 			http.Error(w, `{"error":"gate upstream failed"}`, http.StatusBadGateway)
@@ -177,24 +202,24 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeSwapResult(w, result)
 	case DecisionHold:
 		status = http.StatusPreconditionRequired
-		rawReceipt = d.decisionReceipt(w, rec, service, r.Method, path, status, DecisionHold, ruleSetHash, approvalID)
+		rawReceipt = d.decisionReceipt(w, accountID, c.keyID, c.agentID, service, r.Method, path, status, DecisionHold, ruleSetHash, approvalID)
 		writeDecisionApproval(w, status, DecisionHold, approvalID)
 	case DecisionLimit:
 		status = http.StatusTooManyRequests
-		rawReceipt = d.decisionReceipt(w, rec, service, r.Method, path, status, DecisionLimit, ruleSetHash, approvalID)
+		rawReceipt = d.decisionReceipt(w, accountID, c.keyID, c.agentID, service, r.Method, path, status, DecisionLimit, ruleSetHash, approvalID)
 		writeDecision(w, status, DecisionLimit)
 	case DecisionStopped:
 		status = http.StatusLocked
-		rawReceipt = d.decisionReceipt(w, rec, service, r.Method, path, status, DecisionStopped, ruleSetHash, approvalID)
+		rawReceipt = d.decisionReceipt(w, accountID, c.keyID, c.agentID, service, r.Method, path, status, DecisionStopped, ruleSetHash, approvalID)
 		writeDecision(w, status, DecisionStopped)
 	default:
 		status = http.StatusForbidden
-		rawReceipt = d.decisionReceipt(w, rec, service, r.Method, path, status, DecisionDeny, ruleSetHash, approvalID)
+		rawReceipt = d.decisionReceipt(w, accountID, c.keyID, c.agentID, service, r.Method, path, status, DecisionDeny, ruleSetHash, approvalID)
 		writeDecisionApproval(w, status, DecisionDeny, approvalID)
 	}
 	d.vault.PushReceipt(r.Context(), ReceiptPing{
 		AccountID:   accountID,
-		AgentID:     rec.AgentID,
+		AgentID:     c.agentID,
 		Service:     service,
 		Method:      r.Method,
 		Path:        path,
@@ -207,19 +232,60 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (d *Door) resolveAccount(w http.ResponseWriter, r *http.Request) (StandinRecord, bool) {
+// resolveBox loads the sealed box by key id. A legacy box without a key-id
+// record is still reachable through the host the caller named, as long as the
+// sealed key id matches.
+func (d *Door) resolveBox(accountID, keyID, hostHeader string) (boxRecord, string, bool) {
+	if keyID == "" {
+		return boxRecord{}, "", false
+	}
+	box, host, err := d.vault.GetBoxByKeyID(accountID, keyID)
+	if err != nil {
+		if hostHeader == "" {
+			return boxRecord{}, "", false
+		}
+		legacy, gerr := d.vault.GetBox(accountID, hostHeader)
+		if gerr != nil || legacy.KeyID != keyID {
+			return boxRecord{}, "", false
+		}
+		return legacy, hostHeader, true
+	}
+	if box.KeyID != keyID || host == "" {
+		return boxRecord{}, "", false
+	}
+	if hostHeader != "" && !strings.EqualFold(host, hostHeader) {
+		return boxRecord{}, "", false
+	}
+	return box, host, true
+}
+
+func (d *Door) resolveCaller(w http.ResponseWriter, r *http.Request) (caller, bool) {
 	key := r.Header.Get("X-API-Key")
 	if key == "" {
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-		return StandinRecord{}, false
+		return caller{}, false
+	}
+	if IsGateKey(key) {
+		rec, err := d.vault.LookupGateKey(r.Context(), key)
+		if err != nil {
+			slog.Warn("gate refused gate key", "error", err)
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return caller{}, false
+		}
+		return caller{
+			accountID: rec.AccountID,
+			agentID:   rec.AgentID,
+			gateKey:   true,
+			networks:  rec.AllowedNetworks,
+		}, true
 	}
 	rec, err := d.vault.LookupStandin(r.Context(), key)
 	if err != nil {
 		slog.Warn("gate unknown stand-in key")
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-		return StandinRecord{}, false
+		return caller{}, false
 	}
-	return rec, true
+	return caller{accountID: rec.AccountID, agentID: rec.AgentID, keyID: rec.RuleID}, true
 }
 
 func firstHeaders(h http.Header) map[string]string {
@@ -283,7 +349,7 @@ func isSkippedForwardHeader(k string) bool {
 	case "Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization",
 		"Te", "Trailer", "Transfer-Encoding", "Upgrade",
 		"Host", "Content-Length", "Authorization",
-		"X-Api-Key", "X-Gate-Host", "X-Gate-Path":
+		"X-Api-Key", "X-Gate-Host", "X-Gate-Path", "X-Gate-Service":
 		return true
 	}
 	return false

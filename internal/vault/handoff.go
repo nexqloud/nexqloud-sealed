@@ -353,6 +353,14 @@ func (v *Vault) PullHandoff(ctx context.Context, oldURL, controlToken, manifest 
 				continue
 			}
 		}
+		if hash, isGateKey := strings.CutPrefix(key, "gatekey:"); isGateKey {
+			if _, tombstoned := resp.State[forgottenGateKeyKey(hash)]; tombstoned {
+				continue
+			}
+			if _, terr := v.store.Get(ctx, forgottenGateKeyKey(hash)); terr == nil {
+				continue
+			}
+		}
 		if perr := v.store.Put(ctx, key, val); perr != nil {
 			return fmt.Errorf("handoff: store state %s: %w", key, perr)
 		}
