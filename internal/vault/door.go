@@ -101,6 +101,41 @@ func (d *Door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// ServePublic handles one call from the public door: the key was read from the
+// provider's usual header, and the target host comes only from the sealed key.
+func (d *Door) ServePublic(w http.ResponseWriter, r *http.Request, service, path string) {
+	if d.vault.Frozen() {
+		http.Error(w, `{"error":"gate is handing over"}`, http.StatusServiceUnavailable)
+		return
+	}
+	key, ok := publicRequestKey(r.Header)
+	if !ok {
+		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		return
+	}
+	c, ok := d.resolveKey(w, r.Context(), key)
+	if !ok {
+		return
+	}
+	headers := r.Header.Clone()
+	headers.Del("Authorization")
+	headers.Del("X-Api-Key")
+	headers.Del("X-Gate-Host")
+	headers.Del("X-Gate-Path")
+	headers.Del("X-Gate-Service")
+	d.admit(w, doorCall{
+		ctx:        r.Context(),
+		caller:     c,
+		service:    service,
+		method:     r.Method,
+		path:       path,
+		headers:    headers,
+		body:       r.Body,
+		remoteAddr: r.RemoteAddr,
+		public:     true,
+	})
+}
+
 // admit does everything after the caller is known: block and network checks,
 // name to key id, box lookup, rules, approvals, swap and receipts.
 func (d *Door) admit(w http.ResponseWriter, c doorCall) {
@@ -336,6 +371,44 @@ func (d *Door) resolveKey(w http.ResponseWriter, ctx context.Context, key string
 		return caller{}, false
 	}
 	return caller{accountID: rec.AccountID, agentID: rec.AgentID, keyID: rec.RuleID}, true
+}
+
+// publicRequestKey reads the gate or stand-in key from Authorization (Bearer
+// or Basic, username or password) or X-Api-Key. A call carrying two different
+// keys is refused.
+func publicRequestKey(h http.Header) (string, bool) {
+	var keys []string
+	add := func(k string) {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			return
+		}
+		for _, seen := range keys {
+			if seen == k {
+				return
+			}
+		}
+		keys = append(keys, k)
+	}
+	add(h.Get("X-Api-Key"))
+	if auth := strings.TrimSpace(h.Get("Authorization")); auth != "" {
+		if scheme, rest, ok := strings.Cut(auth, " "); ok {
+			switch strings.ToLower(scheme) {
+			case "bearer":
+				add(rest)
+			case "basic":
+				if raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(rest)); err == nil {
+					user, pass, _ := strings.Cut(string(raw), ":")
+					add(user)
+					add(pass)
+				}
+			}
+		}
+	}
+	if len(keys) != 1 {
+		return "", false
+	}
+	return keys[0], true
 }
 
 func firstHeaders(h http.Header) map[string]string {
