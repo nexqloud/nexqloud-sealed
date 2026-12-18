@@ -276,27 +276,18 @@ func (v *Vault) SealKeyLocked(accountID, service string, envelope []byte, keyID 
 	}
 	payload.ServiceName = serviceName
 	if existing, err := v.GetBox(accountID, service); err == nil && existing.KeyID == keyID && existing.Locked {
-		if existing.ServiceName != "" && existing.ServiceName != serviceName {
-			return "", "", "", fmt.Errorf("vault: sealed key already has service name %q", existing.ServiceName)
+		if existing.ServiceName != serviceName {
+			return "", "", "", fmt.Errorf("vault: sealed key service name does not match the sealed envelope")
 		}
 		nameEntries, nerr := v.serviceNameEntries(context.Background(), accountID, keyID, serviceName)
 		if nerr != nil {
 			return "", "", "", nerr
 		}
-		var entries []Entry
-		if existing.ServiceName != serviceName {
-			existing.ServiceName = serviceName
-			b, merr := json.Marshal(existing)
-			if merr != nil {
-				return "", "", "", merr
-			}
-			entries = append(entries, Entry{Key: boxStoreKey(accountID, service), Value: b})
-		}
 		e, eerr := boxIDEntry(accountID, service, existing)
 		if eerr != nil {
 			return "", "", "", eerr
 		}
-		entries = append(entries, e)
+		entries := []Entry{e}
 		entries = append(entries, nameEntries...)
 		if perr := v.store.PutBatch(context.Background(), entries); perr != nil {
 			return "", "", "", perr

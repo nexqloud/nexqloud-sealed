@@ -769,41 +769,26 @@ func (s *server) handleStandinsReplace(w http.ResponseWriter, r *http.Request) {
 
 // handleGateKeys replaces an agent's complete set of gate keys. Hashes left
 // out are revoked and tombstoned. PUT /v1/gate-keys
-// {account, agent, keys: [{hash, valid_until, allowed_networks}]}
+// {account_id, agent_id, keys: [{hash, valid_until, allowed_networks}]}
 func (s *server) handleGateKeys(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPut {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	var req struct {
-		Account   string               `json:"account"`
 		AccountID string               `json:"account_id"`
-		Agent     string               `json:"agent"`
 		AgentID   string               `json:"agent_id"`
 		Keys      []vault.GateKeyInput `json:"keys"`
-		GateKeys  []vault.GateKeyInput `json:"gate_keys"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
-	accountID := req.Account
-	if accountID == "" {
-		accountID = req.AccountID
-	}
-	agentID := req.Agent
-	if agentID == "" {
-		agentID = req.AgentID
-	}
-	if accountID == "" || agentID == "" {
-		http.Error(w, "account and agent are required", http.StatusBadRequest)
+	if req.AccountID == "" || req.AgentID == "" {
+		http.Error(w, "account_id and agent_id are required", http.StatusBadRequest)
 		return
 	}
-	keys := req.Keys
-	if keys == nil {
-		keys = req.GateKeys
-	}
-	if err := s.vault.ReplaceGateKeys(r.Context(), accountID, agentID, keys); err != nil {
+	if err := s.vault.ReplaceGateKeys(r.Context(), req.AccountID, req.AgentID, req.Keys); err != nil {
 		log.Printf("replace gate keys: %v", err)
 		switch {
 		case errors.Is(err, vault.ErrGateKeyRetired):

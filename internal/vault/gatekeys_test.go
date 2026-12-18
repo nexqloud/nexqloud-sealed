@@ -131,6 +131,9 @@ func TestRevokedExpiredAndUnknownServiceAreRefused(t *testing.T) {
 		t.Fatalf("stripe call status = %d, body=%s", rec.Code, rec.Body.String())
 	}
 
+	if err := v.DeleteKey(ctx, "other-account", tempID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("delete with the wrong account: err = %v, want ErrNotFound", err)
+	}
 	if err := v.DeleteKey(ctx, "acct1", tempID); err != nil {
 		t.Fatalf("delete key: %v", err)
 	}

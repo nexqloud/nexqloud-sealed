@@ -98,6 +98,16 @@ func (v *Vault) DeleteKey(ctx context.Context, accountID, keyID string) error {
 	if accountID == "" || keyID == "" {
 		return fmt.Errorf("vault: account id and key id are required")
 	}
+	owner, err := v.store.Get(ctx, keyOwnerKey(keyID))
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if strings.TrimSpace(string(owner)) != accountID {
+		return ErrNotFound
+	}
 	entries := []Entry{
 		{Key: keyOwnerKey(keyID), Delete: true},
 		{Key: rulesStoreKey(keyID), Delete: true},
