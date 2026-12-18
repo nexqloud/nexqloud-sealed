@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -152,10 +153,11 @@ func (d *Door) admit(w http.ResponseWriter, c doorCall) {
 			w.Header().Set("SealedBox-Decision", string(decision))
 		}
 	}
+	sealedHost := ""
 	deny := func(service string, path string, status int, ruleSetHash, approvalID string) {
 		markDecision(DecisionDeny)
 		raw := d.decisionReceipt(w, c.caller.accountID, c.caller.keyID, c.caller.agentID, service, c.method, path, status, DecisionDeny, ruleSetHash, approvalID)
-		writeDecision(w, status, DecisionDeny)
+		writeDecisionApproval(w, status, DecisionDeny, "", sealedHost)
 		d.vault.PushReceipt(ctx, ReceiptPing{
 			AccountID: accountID,
 			AgentID:   c.caller.agentID,
@@ -213,6 +215,7 @@ func (d *Door) admit(w http.ResponseWriter, c doorCall) {
 		}
 	}
 	service := host
+	sealedHost = host
 
 	if c.body == nil {
 		c.body = http.NoBody
@@ -290,22 +293,22 @@ func (d *Door) admit(w http.ResponseWriter, c doorCall) {
 		status = http.StatusPreconditionRequired
 		markDecision(DecisionHold)
 		rawReceipt = d.decisionReceipt(w, accountID, c.caller.keyID, c.caller.agentID, service, c.method, path, status, DecisionHold, ruleSetHash, approvalID)
-		writeDecisionApproval(w, status, DecisionHold, approvalID)
+		writeDecisionApproval(w, status, DecisionHold, approvalID, sealedHost)
 	case DecisionLimit:
 		status = http.StatusTooManyRequests
 		markDecision(DecisionLimit)
 		rawReceipt = d.decisionReceipt(w, accountID, c.caller.keyID, c.caller.agentID, service, c.method, path, status, DecisionLimit, ruleSetHash, approvalID)
-		writeDecision(w, status, DecisionLimit)
+		writeDecisionApproval(w, status, DecisionLimit, approvalID, sealedHost)
 	case DecisionStopped:
 		status = http.StatusLocked
 		markDecision(DecisionStopped)
 		rawReceipt = d.decisionReceipt(w, accountID, c.caller.keyID, c.caller.agentID, service, c.method, path, status, DecisionStopped, ruleSetHash, approvalID)
-		writeDecision(w, status, DecisionStopped)
+		writeDecisionApproval(w, status, DecisionStopped, approvalID, sealedHost)
 	default:
 		status = http.StatusForbidden
 		markDecision(DecisionDeny)
 		rawReceipt = d.decisionReceipt(w, accountID, c.caller.keyID, c.caller.agentID, service, c.method, path, status, DecisionDeny, ruleSetHash, approvalID)
-		writeDecisionApproval(w, status, DecisionDeny, approvalID)
+		writeDecisionApproval(w, status, DecisionDeny, approvalID, sealedHost)
 	}
 	d.vault.PushReceipt(ctx, ReceiptPing{
 		AccountID:   accountID,
@@ -426,18 +429,65 @@ func hashBytes(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func writeDecision(w http.ResponseWriter, code int, d Decision) {
-	writeDecisionApproval(w, code, d, "")
+type refusalStyle struct {
+	outerType string
+	errorType string
 }
 
-func writeDecisionApproval(w http.ResponseWriter, code int, d Decision, approvalID string) {
+var refusalStyles = map[string]refusalStyle{
+	"api.stripe.com": {errorType: "invalid_request_error"},
+}
+
+type refusalError struct {
+	Type       string `json:"type"`
+	Code       string `json:"code"`
+	Message    string `json:"message"`
+	Decision   string `json:"decision"`
+	ApprovalID string `json:"approval_id,omitempty"`
+}
+
+func refusalMessage(d Decision, approvalID string) string {
+	switch d {
+	case DecisionHold:
+		return fmt.Sprintf("Held for approval in SealedBox (approval %s). Send the same request again after it is approved.", approvalID)
+	case DecisionDeny:
+		return "Refused by a SealedBox rule."
+	case DecisionLimit:
+		return "Limited by a SealedBox rule."
+	case DecisionStopped:
+		return "Stopped by SealedBox."
+	}
+	return "Refused by a SealedBox rule."
+}
+
+func writeDecisionApproval(w http.ResponseWriter, code int, d Decision, approvalID, host string) {
+	decision := string(d)
+	style := refusalStyle{outerType: "error", errorType: "sealedbox_" + decision}
+	if override, ok := refusalStyles[strings.ToLower(host)]; ok {
+		style = override
+		if style.errorType == "" {
+			style.errorType = "sealedbox_" + decision
+		}
+	}
+	errObj := refusalError{
+		Type:     style.errorType,
+		Code:     "sealedbox_" + decision,
+		Message:  refusalMessage(d, approvalID),
+		Decision: decision,
+	}
+	if d == DecisionHold {
+		errObj.ApprovalID = approvalID
+		if approvalID != "" {
+			w.Header().Set("SealedBox-Approval", approvalID)
+		}
+	}
+	body := map[string]any{"error": errObj}
+	if style.outerType != "" {
+		body["type"] = style.outerType
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	out := map[string]string{"decision": string(d)}
-	if approvalID != "" {
-		out["approval_id"] = approvalID
-	}
-	_ = json.NewEncoder(w).Encode(out)
+	_ = json.NewEncoder(w).Encode(body)
 }
 
 func writeSwapResult(w http.ResponseWriter, result SwapResult) {

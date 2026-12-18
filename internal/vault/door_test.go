@@ -197,7 +197,11 @@ func doGated(door *Door, standin, host, method, path, body string) *httptest.Res
 }
 
 func decisionOf(rec *httptest.ResponseRecorder) string {
-	var m map[string]string
-	_ = json.Unmarshal(rec.Body.Bytes(), &m)
-	return m["decision"]
+	var body struct {
+		Error struct {
+			Decision string `json:"decision"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	return body.Error.Decision
 }
