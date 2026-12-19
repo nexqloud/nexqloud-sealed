@@ -472,6 +472,17 @@ func (v *Vault) ImportLockedBox(accountID, service, keyID, lockedBox, wrappedSee
 	} else if ok {
 		entries = append(entries, e)
 	}
+	if strings.TrimSpace(payload.Rules) != "" {
+		_, rerr := v.store.Get(context.Background(), "rulever:"+keyID)
+		switch {
+		case errors.Is(rerr, ErrNotFound):
+			entries = append(entries,
+				Entry{Key: rulesStoreKey(keyID), Value: []byte(payload.Rules)},
+				Entry{Key: "rulever:" + keyID, Value: mustJSON(ruleVersionRecord{Version: 0, Rule: payload.Rules})})
+		case rerr != nil:
+			return "", "", rerr
+		}
+	}
 	if err := v.store.PutBatch(context.Background(), entries); err != nil {
 		return "", "", err
 	}
