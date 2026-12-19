@@ -66,6 +66,7 @@ func main() {
 	controlMux.HandleFunc("/v1/tls/public-csr", srv.requireReady(requireControlToken(srv.handlePublicCSR)))
 	controlMux.HandleFunc("/v1/tls/public-cert", srv.requireReady(requireControlToken(srv.handlePublicCert)))
 	controlMux.HandleFunc("/v1/passkeys", srv.requireReady(requireControlToken(srv.handlePasskeys)))
+	controlMux.HandleFunc("/v1/state/status", srv.requireReady(requireControlToken(srv.handleStateStatus)))
 	registerPasskeyReset(controlMux, srv)
 	controlMux.HandleFunc("/v1/handoff/challenge", srv.requireReady(requireControlToken(srv.handleHandoffChallenge)))
 	controlMux.HandleFunc("/v1/handoff/claim", srv.requireReady(requireControlToken(srv.handleHandoffClaim)))
@@ -207,7 +208,7 @@ func requireControlToken(next http.HandlerFunc) http.HandlerFunc {
 func mergeMux(public, control *http.ServeMux) *http.ServeMux {
 	out := http.NewServeMux()
 	out.Handle("/", public)
-	for _, path := range []string{"/v1/keys", "/v1/rules", "/v1/standins", "/v1/standins/replace", "/v1/gate-keys", "/v1/agents/blocked", "/v1/action-challenge", "/v1/approvals", "/v1/approvals/decide", "/v1/chipsecrets", "/v1/tls/cert", "/v1/tls/public-csr", "/v1/tls/public-cert", "/v1/passkeys", "/v1/passkeys/reset", "/v1/handoff/challenge", "/v1/handoff/claim", "/v1/handoff/pull", "/v1/handoff/unfreeze", "/gate"} {
+	for _, path := range []string{"/v1/keys", "/v1/rules", "/v1/standins", "/v1/standins/replace", "/v1/gate-keys", "/v1/agents/blocked", "/v1/action-challenge", "/v1/approvals", "/v1/approvals/decide", "/v1/chipsecrets", "/v1/tls/cert", "/v1/tls/public-csr", "/v1/tls/public-cert", "/v1/passkeys", "/v1/passkeys/reset", "/v1/state/status", "/v1/handoff/challenge", "/v1/handoff/claim", "/v1/handoff/pull", "/v1/handoff/unfreeze", "/gate"} {
 		p := path
 		out.HandleFunc(p, func(w http.ResponseWriter, r *http.Request) {
 			control.ServeHTTP(w, r)
@@ -539,7 +540,7 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if s.ready.Load() {
 		status = "ok"
 	}
-	out := map[string]any{"status": status}
+	out := map[string]any{"status": status, "boot_id": s.vault.BootID()}
 	if used, capacity, full, failed, ok := s.vault.DiskUsage(); ok {
 		out["disk_used_bytes"] = used
 		out["disk_capacity_bytes"] = capacity
@@ -547,6 +548,23 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		out["disk_failed"] = failed
 	}
 	_ = json.NewEncoder(w).Encode(out)
+}
+
+// handleStateStatus lists the ids the vault holds (no secret values) so the
+// control plane can repair only what is missing.
+func (s *server) handleStateStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	st, err := s.vault.Status()
+	if err != nil {
+		log.Printf("state status: %v", err)
+		http.Error(w, "could not read state status", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(st)
 }
 
 func (s *server) requireReady(next http.HandlerFunc) http.HandlerFunc {
